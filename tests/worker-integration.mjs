@@ -653,7 +653,7 @@ test('native asset protocol leases test chunks and recomputes group scores on th
   }
   const chunkResponse = await worker.fetch(request('/api/native/chunks/' + chunkId, { headers }), env)
   assert.equal(chunkResponse.status, 200)
-  assert.deepEqual(new Uint8Array(await chunkResponse.arrayBuffer()), chunkData)
+  assert.deepEqual(Buffer.from(await chunkResponse.arrayBuffer()), chunkData)
   assert.match(chunkResponse.headers.get('x-hsoj-sha256') || '', /^[a-f0-9]{64}$/)
   const wrongLease = await worker.fetch(request('/api/native/chunks/' + chunkId, {
     headers: { ...headers, 'X-HsOJ-Lease-Token': 'not-the-lease' },
