@@ -1,5 +1,9 @@
 import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
+import {
+  flattenTestdata,
+  readTestdata,
+} from '../../../shared/contracts/testdata'
 
 const LEASE_MS = 10 * 60_000
 const MAX_ATTEMPTS = 3
@@ -101,7 +105,7 @@ export async function nativeHealth(db: Env['DB']): Promise<{
            AND s.user_id!='__native_verify__' AND p.hidden_at IS NULL
            AND (s.scope='practice' AND s.batch_id IS NULL OR
              s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
-               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))`
+               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))`,
       )
       .first<{ n?: unknown }>(),
     db
@@ -112,7 +116,7 @@ export async function nativeHealth(db: Env['DB']): Promise<{
            AND s.user_id!='__native_verify__' AND p.hidden_at IS NULL
            AND (s.scope='practice' AND s.batch_id IS NULL OR
              s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
-               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))`
+               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))`,
       )
       .first<{ n?: unknown }>(),
   ])
@@ -216,7 +220,7 @@ async function claim(
   }
   let cases: unknown
   try {
-    cases = await casesObj.json()
+    cases = flattenTestdata(readTestdata(await casesObj.json()))
   } catch {
     cases = null
   }

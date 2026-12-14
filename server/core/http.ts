@@ -13,9 +13,12 @@ export const fail = (status: number, code: string, message: string): Response =>
   json({ error: { code, message } }, status)
 
 const MAX_BODY = 1024 * 1024
-export async function body(req: Request): Promise<Record<string, unknown>> {
+export async function body(
+  req: Request,
+  maxBody = MAX_BODY,
+): Promise<Record<string, unknown>> {
   const declared = Number(req.headers.get('content-length') || 0)
-  if (declared > MAX_BODY) throw new Error('too_large')
+  if (declared > maxBody) throw new Error('too_large')
   const reader = req.body?.getReader()
   const chunks: Uint8Array[] = []
   let size = 0
@@ -24,7 +27,7 @@ export async function body(req: Request): Promise<Record<string, unknown>> {
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > MAX_BODY) {
+      if (size > maxBody) {
         await reader.cancel()
         throw new Error('too_large')
       }

@@ -1,6 +1,11 @@
 import { body, fail, json } from '../../core/http'
 import type { Env } from '../../core/types'
 import { getActor } from '../auth/routes'
+import {
+  fromLegacyCases,
+  readTestdata,
+  validateTestdata,
+} from '../../../shared/contracts/testdata'
 
 type Problem = Record<string, unknown> & {
   id: string
@@ -9,7 +14,6 @@ type Problem = Record<string, unknown> & {
   kind: string
   statement: string
   tags_json: string
-  samples_json: string
   limits_json: string
   cases_key: string
   created_by: string
@@ -21,59 +25,24 @@ type Problem = Record<string, unknown> & {
 const stamp = () => new Date().toISOString()
 const clean = (s: unknown, max: number) =>
   typeof s === 'string' && s.length <= max ? s : null
-const normalizeCases = (value: unknown, allowPath: boolean) => {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 500)
-    return null
-  const seen = new Set<string>()
-  const result: { input: string; output: string; path?: string }[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-    const c = item as Record<string, unknown>
-    const output = c.output === undefined ? c.expected : c.output
-    if (clean(c.input, 50000) === null || clean(output, 50000) === null)
-      return null
-    const row: { input: string; output: string; path?: string } = {
-      input: c.input as string,
-      output: output as string,
-    }
-    if (c.path !== undefined) {
-      if (
-        !allowPath ||
-        typeof c.path !== 'string' ||
-        c.path.length > 255 ||
-        !c.path.toLowerCase().endsWith('.in') ||
-        c.path.startsWith('/') ||
-        c.path.includes('\\') ||
-        c.path.includes(':') ||
-        /[\x00-\x1f\x7f]/.test(c.path)
-      )
-        return null
-      if (
-        c.path.split('/').some((part) => !part || part === '.' || part === '..')
-      )
-        return null
-      const key = c.path.toLowerCase()
-      if (seen.has(key)) return null
-      seen.add(key)
-      row.path = c.path
-    }
-    result.push(row)
-  }
-  return result
-}
-const normalizeSamples = (value: unknown) => {
-  if (!Array.isArray(value) || value.length > 20) return null
-  const result: { input: string; output: string }[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-    const c = item as Record<string, unknown>
-    const output = c.output === undefined ? c.expected : c.output
-    if (clean(c.input, 50000) === null || clean(output, 50000) === null)
-      return null
-    result.push({ input: c.input as string, output: output as string })
-  }
-  return result
-}
+const normalizeSamples = (
+  value: unknown,
+): { input: string; output: string }[] =>
+  Array.isArray(value)
+    ? value
+        .flatMap((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item))
+            return []
+          const row = item as Record<string, unknown>
+          const output = row.output ?? row.expected
+          return typeof row.input === 'string' && typeof output === 'string'
+            ? [{ input: row.input, output }]
+            : []
+        })
+        .slice(0, 20)
+    : []
+const hasUnsupportedFields = (b: Record<string, unknown>, allowed: string[]) =>
+  Object.keys(b).some((key) => !allowed.includes(key))
 const view = (p: Problem, actor: Awaited<ReturnType<typeof getActor>>) => {
   const raw = JSON.parse(p.limits_json || '{}') as Record<string, unknown>
   const limits = { timeMs: raw.timeMs, memoryMb: raw.memoryMb }
@@ -85,11 +54,11 @@ const view = (p: Problem, actor: Awaited<ReturnType<typeof getActor>>) => {
     statement: p.statement,
     tags: JSON.parse(p.tags_json || '[]'),
     limits,
-    sampleCases: normalizeSamples(JSON.parse(p.samples_json || '[]')) || [],
     languages: p.kind === 'output-only' ? ['output-only'] : ['cpp-native'],
     canEdit: !!actor && !!actor?.isOwner,
     canModerate: !!actor?.isOwner,
     hidden: p.hidden_at != null,
+    hasTestdata: raw.hasTestdata !== false,
     revision: Number(p.revision) || 1,
   }
 }
@@ -164,6 +133,46 @@ const SEED = [
 
 /** Idempotently seeds only missing examples; full answer data stays in private R2. */
 export async function seedProblems(env: Env): Promise<void> {
+  const contentDone = await env.DB.prepare(
+    "SELECT key FROM data_migrations WHERE key='problem-markdown-samples'",
+  ).first()
+  if (!contentDone) {
+    const rows = await env.DB.prepare(
+      'SELECT id,statement,samples_json,cases_key FROM problems',
+    ).all<{
+      id: string
+      statement: string
+      samples_json: string
+      cases_key: string
+    }>()
+    for (const row of rows.results || []) {
+      const legacySamples = row.samples_json || '[]'
+      const samples = normalizeSamples(JSON.parse(legacySamples))
+      if (samples.length) {
+        const markdown = `\n\n## 示例\n\n${samples.map((s) => `输入：\n\n\`\`\`text\n${s.input.replace(/\n$/, '')}\n\`\`\`\n\n输出：\n\n\`\`\`text\n${s.output.replace(/\n$/, '')}\n\`\`\``).join('\n\n')}`
+        await env.DB.prepare(
+          "UPDATE problems SET statement=statement||?,samples_json='[]' WHERE id=? AND samples_json=?",
+        )
+          .bind(markdown, row.id, legacySamples)
+          .run()
+      } else {
+        await env.DB.prepare(
+          "UPDATE problems SET samples_json='[]' WHERE id=? AND samples_json=?",
+        )
+          .bind(row.id, legacySamples)
+          .run()
+      }
+    }
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO data_migrations(key,applied_at) VALUES('problem-markdown-samples',?)",
+    )
+      .bind(Date.now())
+      .run()
+  }
+  const initialized = await env.DB.prepare(
+    "SELECT key FROM data_migrations WHERE key='problem-seed-bootstrap'",
+  ).first()
+  if (initialized) return
   const slugs = SEED.map((p) => p.slug)
   const existing = await env.DB.prepare(
     `SELECT slug FROM problems WHERE slug IN (${slugs.map(() => '?').join(',')})`,
@@ -175,7 +184,8 @@ export async function seedProblems(env: Env): Promise<void> {
     if (have.has(p.slug)) continue
     const id = `seed-${p.slug}`,
       key = `problems/${id}/cases.json`
-    await env.BUCKET.put(key, JSON.stringify(p.cases), {
+    const testdata = fromLegacyCases(p.cases)
+    await env.BUCKET.put(key, JSON.stringify(testdata), {
       httpMetadata: { contentType: 'application/json' },
     })
     try {
@@ -187,9 +197,9 @@ export async function seedProblems(env: Env): Promise<void> {
           p.slug,
           p.title,
           p.kind || 'program',
-          p.statement,
+          `${p.statement}\n\n## 示例\n\n${p.samples.map((s) => `输入：\n\n\`\`\`text\n${s.input.replace(/\n$/, '')}\n\`\`\`\n\n输出：\n\n\`\`\`text\n${s.output.replace(/\n$/, '')}\n\`\`\``).join('\n\n')}`,
           JSON.stringify(p.tags),
-          JSON.stringify(p.samples),
+          '[]',
           key,
           JSON.stringify({
             timeMs: 2000,
@@ -205,6 +215,11 @@ export async function seedProblems(env: Env): Promise<void> {
       throw error
     }
   }
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO data_migrations(key,applied_at) VALUES('problem-seed-bootstrap',?)",
+  )
+    .bind(Date.now())
+    .run()
 }
 
 export async function handleProblems(
@@ -212,6 +227,8 @@ export async function handleProblems(
   env: Env,
   path: string,
 ): Promise<Response | null> {
+  if (/^\/api\/problems\/[a-z0-9-]{1,80}\/edit$/.test(path))
+    await seedProblems(env)
   const url = new URL(req.url)
   const actor = await getActor(req, env)
   if (path === '/api/problems' && req.method === 'GET') {
@@ -291,15 +308,12 @@ export async function handleProblems(
             'Problem editing is not allowed',
           )
     if (req.method === 'GET') {
-      let cases: unknown[] = []
+      let cases: unknown
       try {
         const obj = await env.BUCKET.get(p.cases_key)
         if (!obj)
           return fail(500, 'storage_error', 'Problem data is unavailable')
-        const normalized = normalizeCases(await obj.json(), true)
-        if (!normalized)
-          return fail(500, 'storage_error', 'Problem data is invalid')
-        cases = normalized
+        cases = readTestdata(await obj.json())
       } catch {
         return fail(500, 'storage_error', 'Problem data is unavailable')
       }
@@ -327,19 +341,23 @@ export async function handleProblems(
       return json({
         problem: {
           ...view(latest, refreshedActor),
-          cases,
+          testdata: cases,
           revision: Number(latest.revision) || 1,
         },
       })
     }
     let b: Record<string, unknown>
     try {
-      b = await body(req)
-    } catch {
-      return fail(400, 'bad_request', 'Invalid request body')
+      b = await body(req, 18 * 1024 * 1024)
+    } catch (e) {
+      const code = (e as Error).message
+      return fail(
+        code === 'too_large' ? 413 : 400,
+        code,
+        'Invalid request body',
+      )
     }
-    const samples = normalizeSamples(b.samples),
-      cases = normalizeCases(b.cases, true)
+    const testdataError = validateTestdata(b.testdata)
     const revision = Number(b.revision)
     const kind = b.kind === undefined ? p.kind : b.kind
     if (!Number.isInteger(revision) || revision !== Number(p.revision || 1))
@@ -352,10 +370,18 @@ export async function handleProblems(
       !clean(b.title, 200) ||
       !clean(b.statement, 30000) ||
       !['program', 'output-only'].includes(String(kind)) ||
-      !samples ||
-      !cases ||
-      cases.length < 1 ||
-      cases.length > 500
+      testdataError ||
+      hasUnsupportedFields(b, [
+        'slug',
+        'title',
+        'statement',
+        'tags',
+        'kind',
+        'limits',
+        'revision',
+        'testdata',
+      ]) ||
+      (b.slug !== undefined && b.slug !== p.slug)
     )
       return fail(
         400,
@@ -364,6 +390,7 @@ export async function handleProblems(
       )
     const num = (v: unknown, fallback: number, min: number, max: number) =>
       Math.min(max, Math.max(min, Number(v) || fallback))
+    const canonicalTestdata = readTestdata(b.testdata)
     const limits = {
       timeMs: num(
         (b.limits as Record<string, unknown> | undefined)?.timeMs,
@@ -378,15 +405,11 @@ export async function handleProblems(
         512,
       ),
       languages: kind === 'output-only' ? ['output-only'] : ['cpp-native'],
+      hasTestdata: canonicalTestdata.groups.some((g) => g.cases.length > 0),
     }
     const newKey = `problems/${crypto.randomUUID()}/cases.json`
-    const canonicalCases = cases.map(({ path, input, output }) => ({
-      ...(path === undefined ? {} : { path }),
-      input,
-      output,
-    }))
     try {
-      await env.BUCKET.put(newKey, JSON.stringify(canonicalCases), {
+      await env.BUCKET.put(newKey, JSON.stringify(canonicalTestdata), {
         httpMetadata: { contentType: 'application/json' },
       })
     } catch {
@@ -415,10 +438,10 @@ export async function handleProblems(
     }
     let update
     try {
-      update = await env.DB.prepare(
-        'UPDATE problems SET title=?,kind=?,statement=?,tags_json=?,samples_json=?,cases_key=?,limits_json=?,revision=revision+1 WHERE id=? AND revision=? AND hidden_at IS ? AND deleted_at IS NULL',
-      )
-        .bind(
+      const statements = [
+        env.DB.prepare(
+          'UPDATE problems SET title=?,kind=?,statement=?,tags_json=?,cases_key=?,limits_json=?,revision=revision+1 WHERE id=? AND revision=? AND hidden_at IS ? AND deleted_at IS NULL',
+        ).bind(
           b.title,
           kind,
           b.statement,
@@ -427,17 +450,42 @@ export async function handleProblems(
               ? b.tags.filter((x) => clean(x, 60)).slice(0, 12)
               : [],
           ),
-          JSON.stringify(samples),
           newKey,
           JSON.stringify(limits),
           p.id,
           revision,
           p.hidden_at ?? null,
+        ),
+        env.DB.prepare(
+          'UPDATE submissions SET cases_key=? WHERE problem_id=? AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)',
+        ).bind(newKey, p.id, p.id, newKey, revision + 1),
+        env.DB.prepare(
+          'UPDATE batch_problems SET cases_key=?,limits_json=? WHERE problem_id=? AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)',
+        ).bind(
+          newKey,
+          JSON.stringify(limits),
+          p.id,
+          p.id,
+          newKey,
+          revision + 1,
+        ),
+      ]
+      if (!limits.hasTestdata)
+        statements.push(
+          env.DB.prepare(
+            "UPDATE submissions SET status='finished',verdict='JE',score=0,result_json='{}',updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL WHERE problem_id=? AND status IN ('queued','running') AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)",
+          ).bind(stamp(), p.id, p.id, newKey, revision + 1),
         )
-        .run()
+      const result = await env.DB.batch(statements)
+      update = result[0]
     } catch {
-      // The D1 result may be ambiguous; retain the immutable object rather than
-      // risk deleting data referenced by a committed row.
+      const possiblyCommitted = await env.DB.prepare(
+        'SELECT cases_key FROM problems WHERE id=?',
+      )
+        .bind(p.id)
+        .first<{ cases_key: string }>()
+      if (possiblyCommitted?.cases_key !== newKey)
+        await env.BUCKET.delete(newKey)
       return fail(500, 'storage_error', 'Problem could not be saved')
     }
     if (!update.meta?.changes) {
@@ -448,6 +496,7 @@ export async function handleProblems(
         'Problem changed; reload before editing',
       )
     }
+    await env.BUCKET.delete(p.cases_key)
     const updated = await env.DB.prepare('SELECT * FROM problems WHERE id=?')
       .bind(p.id)
       .first<Problem>()
@@ -472,7 +521,6 @@ export async function handleProblems(
     return json({
       problem: {
         ...view(updated, finalActor),
-        cases: canonicalCases,
         revision: Number(updated?.revision) || revision + 1,
       },
     })
@@ -503,13 +551,47 @@ export async function handleProblems(
     if (!actor) return fail(401, 'unauthenticated', 'Sign in is required')
     if (!actor.isOwner)
       return fail(403, 'forbidden', 'Problem deletion is not allowed')
-    const result = await env.DB.prepare(
-      'UPDATE problems SET deleted_at=?, hidden_at=COALESCE(hidden_at,?), hidden_by=COALESCE(hidden_by,?), revision=revision+1 WHERE slug=? AND deleted_at IS NULL',
+    const target = await env.DB.prepare(
+      'SELECT id,cases_key FROM problems WHERE slug=?',
     )
-      .bind(Date.now(), Date.now(), actor.authId, deleteMatch[1])
-      .run()
-    if (!result.meta?.changes)
-      return fail(404, 'not_found', 'Problem not found')
+      .bind(deleteMatch[1])
+      .first<{ id: string; cases_key: string }>()
+    if (!target) return fail(404, 'not_found', 'Problem not found')
+    const id = target.id
+    const ownedObjects = await env.DB.prepare(
+      'SELECT source_key FROM submissions WHERE problem_id=?',
+    )
+      .bind(id)
+      .all<{ source_key: string }>()
+    const affectedBatches = await env.DB.prepare(
+      'SELECT batch_id FROM batch_problems WHERE problem_id=?',
+    )
+      .bind(id)
+      .all<{ batch_id: string }>()
+    try {
+      const statements = [
+        env.DB.prepare('DELETE FROM batch_programs WHERE problem_id=?').bind(
+          id,
+        ),
+        env.DB.prepare('DELETE FROM batch_problems WHERE problem_id=?').bind(
+          id,
+        ),
+        env.DB.prepare('DELETE FROM submissions WHERE problem_id=?').bind(id),
+        env.DB.prepare('DELETE FROM problems WHERE id=?').bind(id),
+      ]
+      for (const batch of affectedBatches.results || [])
+        statements.push(
+          env.DB.prepare(
+            'DELETE FROM batches WHERE id=? AND NOT EXISTS(SELECT 1 FROM batch_problems WHERE batch_id=?)',
+          ).bind(batch.batch_id, batch.batch_id),
+        )
+      await env.DB.batch(statements)
+      await env.BUCKET.delete(target.cases_key)
+      for (const row of ownedObjects.results || [])
+        await env.BUCKET.delete(row.source_key)
+    } catch {
+      return fail(500, 'storage_error', 'Problem could not be deleted')
+    }
     return json({ ok: true })
   }
   const match = path.match(/^\/api\/problems\/([a-z0-9-]{1,80})$/)
@@ -527,24 +609,29 @@ export async function handleProblems(
   if (!actor) return fail(401, 'unauthenticated', 'Sign in is required')
   let b: Record<string, unknown>
   try {
-    b = await body(req)
+    b = await body(req, 18 * 1024 * 1024)
   } catch (e) {
     const code = (e as Error).message
     return fail(code === 'too_large' ? 413 : 400, code, 'Invalid request body')
   }
-  const samples = normalizeSamples(b.samples),
-    cases = normalizeCases(b.cases, true),
-    kind = b.kind || 'program'
+  const kind = b.kind || 'program'
+  const testdataError = validateTestdata(b.testdata)
   if (
     !/^[a-z0-9][a-z0-9-]{0,79}$/.test(String(b.slug || '')) ||
     b.slug === 'new' ||
     !clean(b.title, 200) ||
     !clean(b.statement, 30000) ||
     !['program', 'output-only'].includes(String(kind)) ||
-    !samples ||
-    !cases ||
-    cases.length < 1 ||
-    cases.length > 500
+    testdataError ||
+    hasUnsupportedFields(b, [
+      'slug',
+      'title',
+      'statement',
+      'tags',
+      'kind',
+      'limits',
+      'testdata',
+    ])
   )
     return fail(
       400,
@@ -556,6 +643,7 @@ export async function handleProblems(
     casesKey = `problems/${id}/cases.json`
   const num = (v: unknown, fallback: number, min: number, max: number) =>
     Math.min(max, Math.max(min, Number(v) || fallback))
+  const canonicalTestdata = readTestdata(b.testdata)
   const limits = {
     timeMs: num(
       (b.limits as Record<string, unknown> | undefined)?.timeMs,
@@ -570,13 +658,9 @@ export async function handleProblems(
       512,
     ),
     languages: kind === 'output-only' ? ['output-only'] : ['cpp-native'],
+    hasTestdata: canonicalTestdata.groups.some((g) => g.cases.length > 0),
   }
-  const canonicalCases = cases.map(({ path, input, output }) => ({
-    ...(path === undefined ? {} : { path }),
-    input,
-    output,
-  }))
-  await env.BUCKET.put(casesKey, JSON.stringify(canonicalCases), {
+  await env.BUCKET.put(casesKey, JSON.stringify(canonicalTestdata), {
     httpMetadata: { contentType: 'application/json' },
   })
   const refreshedActor = await getActor(req, env)
@@ -599,7 +683,7 @@ export async function handleProblems(
             ? b.tags.filter((x) => clean(x, 60)).slice(0, 12)
             : [],
         ),
-        JSON.stringify(samples),
+        '[]',
         casesKey,
         JSON.stringify(limits),
         refreshedActor.authId,
@@ -633,8 +717,8 @@ export async function handleProblems(
               : [],
           ),
         ),
-        limits,
-        sampleCases: samples,
+        limits: { timeMs: limits.timeMs, memoryMb: limits.memoryMb },
+        hasTestdata: limits.hasTestdata,
         languages: limits.languages,
         canEdit: refreshedActor.isOwner,
         canModerate: refreshedActor.isOwner,

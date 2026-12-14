@@ -8,13 +8,14 @@ import {
   type CompilerOptimization,
 } from '../../shared/contracts/compiler'
 import { loadSession, signInUrl } from '../sites/session'
+import ProblemMarkdownView from '../components/ProblemMarkdownView.vue'
 
 type Problem = {
   slug: string
   title: string
   statement: string
   kind?: string
-  sampleCases?: { input: string; output: string }[]
+  hasTestdata?: boolean
 }
 type Health = { native?: { online: boolean; queued: number; running: number } }
 const route = useRoute()
@@ -27,6 +28,7 @@ const loading = ref(true),
   error = ref('')
 const session = ref<Awaited<ReturnType<typeof loadSession>>>(null)
 const source = ref(''),
+  sourceFileName = ref(''),
   standard = ref<CompilerStandard>('c++17'),
   optimization = ref<CompilerOptimization>('-O2')
 const outputOnly = computed(() => problem.value?.kind === 'output-only')
@@ -35,6 +37,7 @@ const draftKey = computed(
 )
 let generation = 0,
   attempt = 0,
+  fileRead = 0,
   idempotencyKey = '',
   fingerprint = ''
 async function api(path: string, init: RequestInit = {}) {
@@ -71,7 +74,11 @@ async function load() {
     } catch {
       health.value = null
     }
-    source.value = sessionStorage.getItem(draftKey.value) || ''
+    source.value =
+      result.problem.kind === 'output-only'
+        ? sessionStorage.getItem(draftKey.value) || ''
+        : ''
+    sourceFileName.value = ''
   } catch (e) {
     if (run === generation) loadError.value = (e as Error).message
   } finally {
@@ -79,13 +86,14 @@ async function load() {
   }
 }
 function saveDraft() {
-  sessionStorage.setItem(draftKey.value, source.value)
+  if (outputOnly.value) sessionStorage.setItem(draftKey.value, source.value)
 }
 async function submit() {
   if (
     !problem.value ||
     !session.value ||
     !source.value.trim() ||
+    problem.value.hasTestdata === false ||
     submitting.value
   )
     return
@@ -147,9 +155,42 @@ async function submit() {
     if (currentAttempt === attempt) submitting.value = false
   }
 }
+async function selectSourceFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const read = ++fileRead
+  source.value = ''
+  sourceFileName.value = ''
+  if (!file) return
+  if (!file.name.toLowerCase().endsWith('.cpp')) {
+    error.value = '请选择 .cpp 源代码文件。'
+    return
+  }
+  if (file.size > 32 * 1024) {
+    error.value = '源代码文件不能超过 32 KiB。'
+    return
+  }
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(
+      await file.arrayBuffer(),
+    )
+    if (read !== fileRead) return
+    source.value = text
+    sourceFileName.value = file.name
+    error.value = ''
+    saveDraft()
+  } catch {
+    if (read !== fileRead) return
+    error.value = '源代码文件必须是有效的 UTF-8 文本。'
+  }
+}
 watch(slug, () => {
   idempotencyKey = ''
   fingerprint = ''
+  fileRead++
+  source.value = ''
+  sourceFileName.value = ''
   void load()
 })
 onMounted(() => {
@@ -158,6 +199,7 @@ onMounted(() => {
 onUnmounted(() => {
   generation++
   attempt++
+  fileRead++
 })
 </script>
 <template>
@@ -176,26 +218,12 @@ onUnmounted(() => {
           <p class="muted mono">{{ problem.slug }}</p>
         </div>
       </header>
+      <p v-if="problem.hasTestdata === false" class="status-card" role="status">
+        此题尚未配置测试数据，暂不可提交评测。
+      </p>
       <div class="submit-layout">
         <section class="card problem-panel">
-          <article class="markdown statement">{{ problem.statement }}</article>
-          <section
-            v-for="(sample, i) in problem.sampleCases || []"
-            :key="i"
-            class="sample"
-          >
-            <h2>样例 {{ i + 1 }}</h2>
-            <div class="sample-grid">
-              <div>
-                <b>输入</b>
-                <pre>{{ sample.input || '（空）' }}</pre>
-              </div>
-              <div>
-                <b>输出</b>
-                <pre>{{ sample.output || '（空）' }}</pre>
-              </div>
-            </div>
-          </section>
+          <ProblemMarkdownView :source="problem.statement" />
         </section>
         <section class="card submit-card" aria-label="提交评测">
           <p v-if="error" class="status-card" role="alert">{{ error }}</p>
@@ -230,7 +258,7 @@ onUnmounted(() => {
               </select></label
             >
           </div>
-          <label class="source-label"
+          <label v-if="outputOnly" class="source-label"
             >{{ outputOnly ? '提交答案' : 'C++ 源代码'
             }}<textarea
               v-model="source"
@@ -238,18 +266,23 @@ onUnmounted(() => {
               autocomplete="off"
               autocapitalize="off"
               @input="saveDraft"
-              :placeholder="
-                outputOnly
-                  ? '单个测试点填写答案；多个测试点填写 JSON 字符串数组'
-                  : '// 在这里编写 C++ 代码'
-              "
+              :placeholder="'单个测试点填写答案；多个测试点填写 JSON 字符串数组'"
             />
           </label>
+          <label v-else class="source-label"
+            >C++ 源代码文件<input
+              type="file"
+              accept=".cpp,text/x-c++src,text/plain"
+              @change="selectSourceFile"
+            /><small>{{
+              sourceFileName || '选择一个 .cpp 文件（最大 32 KiB）'
+            }}</small></label
+          >
           <p class="muted">
             {{
               outputOnly
                 ? '可直接填写单个答案；多个测试点请填写 JSON 字符串数组。'
-                : '源代码将在 HsOJ 上由原生编译器编译并评测。'
+                : '选择本地 .cpp 文件作为提交源码。'
             }}
           </p>
           <div class="submit-actions">
@@ -257,7 +290,12 @@ onUnmounted(() => {
             <button
               v-if="session"
               class="primary"
-              :disabled="!source.trim() || submitting"
+              :disabled="
+                !source.trim() ||
+                (!outputOnly && !sourceFileName) ||
+                submitting ||
+                problem.hasTestdata === false
+              "
               @click="submit"
             >
               {{ submitting ? '提交中…' : '提交评测' }}</button><a
@@ -290,38 +328,6 @@ onUnmounted(() => {
   display: grid;
   gap: 14px;
   min-width: 0;
-}
-.statement {
-  overflow-wrap: anywhere;
-}
-.sample {
-  border-top: 1px solid var(--border);
-  padding-top: 10px;
-}
-.sample h2 {
-  font-size: 1rem;
-}
-.sample-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-.sample-grid > div {
-  min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-}
-.sample-grid b {
-  display: block;
-  padding: 6px 9px;
-  background: var(--surface-muted);
-}
-.sample pre {
-  margin: 0;
-  padding: 9px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 .availability,
 .muted {
@@ -375,9 +381,6 @@ textarea {
 @media (max-width: 600px) {
   .compiler-options {
     grid-template-columns: 1fr 1fr;
-  }
-  .sample-grid {
-    grid-template-columns: 1fr;
   }
   .submit-actions {
     align-items: stretch;

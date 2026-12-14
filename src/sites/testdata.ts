@@ -1,100 +1,122 @@
-export type TestCase = { input: string; output: string; path?: string }
-export type ImportPair = {
-  path: string
-  inputFile?: File
-  outputFile?: File
-  input?: string
-  output?: string
-  status: 'paired' | 'unpaired' | 'duplicate'
-  reason?: string
-}
+import {
+  isTestdataPath,
+  type TestdataCase,
+  type TestdataFile,
+} from '../../shared/contracts/testdata'
 
-export function validTestPath(path: string): boolean {
-  if (
-    !path ||
-    path.length > 255 ||
-    path.startsWith('/') ||
-    /[\\:\u0000-\u001f\u007f]/.test(path)
-  )
-    return false
-  const segments = path.split('/')
+export const MAX_TESTDATA_FILES = 1100
+export const MAX_TESTDATA_CASES = 500
+export const MAX_TESTDATA_BYTES = 8 * 1024 * 1024
+
+export function naturalPathSort(a: string, b: string): number {
   return (
-    segments.every((part) => part !== '' && part !== '.' && part !== '..') &&
-    /\.in$/i.test(path)
+    a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) ||
+    a.localeCompare(b)
   )
 }
 
-export function pairLocalFiles(
-  files: File[],
-  existingPaths: Set<string>,
-): ImportPair[] {
-  const buckets = new Map<
+export function safeTestdataPath(path: string): boolean {
+  return isTestdataPath(path)
+}
+
+export function pairPaths(paths: string[]): TestdataCase[] {
+  const byBase = new Map<
     string,
-    { input: File[]; out: File[]; ans: File[]; stem: string }
+    { input?: string; out?: string; ans?: string }
   >()
-  for (const file of files) {
-    const rel =
-      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
-      file.name
-    const ext = /\.(in|out|ans)$/i.exec(rel)?.[1]?.toLowerCase()
-    if (!ext) continue
-    const path = rel
-    const stem = path.slice(0, -(ext.length + 1))
-    // Directory and basename are case sensitive for pairing; only extensions
-    // are case insensitive. This prevents A/case.in matching a/CASE.out.
-    const bucket = buckets.get(stem) ?? { input: [], out: [], ans: [], stem }
-    if (ext === 'in') bucket.input.push(file)
-    if (ext === 'out') bucket.out.push(file)
-    if (ext === 'ans') bucket.ans.push(file)
-    buckets.set(stem, bucket)
+  for (const path of paths) {
+    if (!safeTestdataPath(path)) continue
+    const match = /\.(in|out|ans)$/i.exec(path)
+    if (!match) continue
+    const base = path.slice(0, -match[0].length)
+    const key = base.toLowerCase()
+    const row = byBase.get(key) ?? {}
+    const ext = match[1].toLowerCase()
+    if (ext === 'in' && !row.input) row.input = path
+    if (ext === 'out' && !row.out) row.out = path
+    if (ext === 'ans' && !row.ans) row.ans = path
+    byBase.set(key, row)
   }
-  const results = [...buckets.values()]
-    .map((bucket) => {
-      const inputFile = bucket.input[0]
-      const outputFile = bucket.out[0] ?? bucket.ans[0]
-      const outputPathFile = bucket.out[0] ?? bucket.ans[0]
-      const previewPath = inputFile
-        ? (inputFile as File & { webkitRelativePath?: string })
-            .webkitRelativePath || inputFile.name
-        : outputPathFile
-          ? (outputPathFile as File & { webkitRelativePath?: string })
-              .webkitRelativePath || outputPathFile.name
-          : `${bucket.stem}.in`
-      const collision =
-        bucket.input.length > 1 ||
-        bucket.out.length > 1 ||
-        (!bucket.out.length && bucket.ans.length > 1)
-      const status =
-        collision ||
-        (inputFile &&
-          (!validTestPath(previewPath) ||
-            existingPaths.has(previewPath.toLowerCase())))
-          ? 'duplicate'
-          : inputFile && outputFile
-            ? 'paired'
-            : 'unpaired'
-      return {
-        path: previewPath,
-        inputFile,
-        outputFile,
-        status,
-        reason: collision ? '所选内容中存在同目录同名重复文件' : undefined,
-      } satisfies ImportPair
-    })
-    .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }))
-  // Different case variants that collapse under the protocol's case-folded
-  // uniqueness rule are all rejected, rather than selecting one silently.
-  const counts = new Map<string, number>()
-  for (const pair of results)
-    if (pair.inputFile)
-      counts.set(
-        pair.path.toLowerCase(),
-        (counts.get(pair.path.toLowerCase()) ?? 0) + 1,
-      )
-  for (const pair of results)
-    if (pair.inputFile && (counts.get(pair.path.toLowerCase()) ?? 0) > 1) {
-      pair.status = 'duplicate'
-      pair.reason = '路径忽略大小写后重名'
+  return [...byBase.values()]
+    .filter((row): row is { input: string; out?: string; ans?: string } =>
+      Boolean(row.input && (row.out || row.ans)),
+    )
+    .sort((a, b) => naturalPathSort(a.input, b.input))
+    .map((row) => ({ input: row.input, output: row.out ?? row.ans! }))
+}
+
+function validArchivePath(path: string): boolean {
+  return (
+    Boolean(path) &&
+    path.length <= 240 &&
+    !path.startsWith('/') &&
+    !/[\\:\u0000-\u001f\u007f]/.test(path) &&
+    path.split('/').every((part) => part && part !== '.' && part !== '..')
+  )
+}
+
+export async function readImportFiles(
+  files: File[],
+  onSkipped?: (path: string) => void,
+): Promise<TestdataFile[]> {
+  const JSZip = (await import('jszip')).default
+  const result: TestdataFile[] = []
+  let total = 0
+  const add = (path: string, content: string) => {
+    if (!safeTestdataPath(path)) throw new Error(`不安全的文件路径：${path}`)
+    total += new TextEncoder().encode(content).byteLength
+    if (total > MAX_TESTDATA_BYTES) throw new Error('导入内容超过 8 MiB 限制')
+    result.push({ path, content })
+    if (result.length > MAX_TESTDATA_FILES)
+      throw new Error('文件数量超过 1100 个限制')
+  }
+  for (const file of files) {
+    if (/\.zip$/i.test(file.name)) {
+      if (file.size > 16 * 1024 * 1024)
+        throw new Error('ZIP 文件超过 16 MiB 限制')
+      const zip = await JSZip.loadAsync(await file.arrayBuffer())
+      for (const [path, entry] of Object.entries(zip.files)) {
+        if (entry.dir) continue
+        const originalPath = (
+          entry as typeof entry & { unsafeOriginalName?: string }
+        ).unsafeOriginalName
+        if (
+          originalPath &&
+          (!validArchivePath(originalPath) || originalPath !== path)
+        )
+          throw new Error(`ZIP 包含不安全或歧义路径：${originalPath}`)
+        if (!validArchivePath(path))
+          throw new Error(`ZIP 包含不安全路径：${path}`)
+        if (!safeTestdataPath(path)) {
+          onSkipped?.(path)
+          continue
+        }
+        const size =
+          (entry as typeof entry & { _data?: { uncompressedSize?: number } })
+            ._data?.uncompressedSize ?? 0
+        if (size > MAX_TESTDATA_BYTES || size + total > MAX_TESTDATA_BYTES)
+          throw new Error('ZIP 内文件超过限制')
+        add(path, await entry.async('string'))
+      }
+    } else {
+      const path =
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        file.name
+      if (safeTestdataPath(path)) {
+        if (file.size + total > MAX_TESTDATA_BYTES)
+          throw new Error('导入内容超过 8 MiB 限制')
+        add(path, await file.text())
+      } else if (validArchivePath(path)) onSkipped?.(path)
+      else throw new Error(`不安全的文件路径：${path}`)
     }
-  return results
+  }
+  const seen = new Set<string>()
+  for (const file of result) {
+    const key = file.path.toLowerCase()
+    if (seen.has(key)) throw new Error(`导入路径重复：${file.path}`)
+    seen.add(key)
+  }
+  if (pairPaths(result.map((file) => file.path)).length > MAX_TESTDATA_CASES)
+    throw new Error('测试用例超过 500 个限制')
+  return result.sort((a, b) => naturalPathSort(a.path, b.path))
 }

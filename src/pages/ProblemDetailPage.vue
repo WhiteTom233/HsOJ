@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { loadSession, viewer } from '../sites/session'
+import ProblemMarkdownView from '../components/ProblemMarkdownView.vue'
 type Problem = {
   id: string
   kind: string
@@ -10,7 +11,7 @@ type Problem = {
   statement: string
   tags: string[]
   limits: { timeMs: number; memoryMb: number }
-  sampleCases: { input: string; output: string }[]
+  hasTestdata?: boolean
   languages: string[]
   hidden?: boolean
   revision?: number
@@ -71,7 +72,11 @@ async function setHidden(hidden: boolean) {
 }
 async function removeProblem() {
   if (!problem.value || deleting.value || !isOwner.value) return
-  if (!window.confirm(`删除题目“${problem.value.title}”？此操作无法撤销。`))
+  if (
+    !window.confirm(
+      `永久删除题目“${problem.value.title}”及其测试数据、提交记录与源代码，并移除相关批次条目？此操作无法撤销。`,
+    )
+  )
     return
   deleting.value = true
   actionError.value = ''
@@ -114,6 +119,7 @@ watch(slug, () => void load())
           <h1>{{ problem.title }}</h1>
         </div>
         <RouterLink
+          v-if="problem.hasTestdata !== false"
           class="primary"
           :to="`/problems/${encodeURIComponent(problem.slug)}/submit`"
           >提交评测</RouterLink
@@ -160,24 +166,10 @@ watch(slug, () => void load())
           >{{ tag }}</span
         >
       </div>
-      <article class="statement markdown-body">{{ problem.statement }}</article>
-      <section
-        v-for="(sample, i) in problem.sampleCases || []"
-        :key="i"
-        class="sample"
-      >
-        <h2>样例 {{ i + 1 }}</h2>
-        <div class="sample-grid">
-          <div>
-            <h3>输入</h3>
-            <pre>{{ sample.input || '（空）' }}</pre>
-          </div>
-          <div>
-            <h3>输出</h3>
-            <pre>{{ sample.output || '（空）' }}</pre>
-          </div>
-        </div>
-      </section>
+      <p v-if="problem.hasTestdata === false" class="notice">
+        此题尚未配置测试数据，暂不可提交评测。
+      </p>
+      <ProblemMarkdownView :source="problem.statement" />
       <aside class="native-status">
         <b>{{
           health?.native?.online
@@ -241,34 +233,6 @@ watch(slug, () => void load())
   background: var(--surface-muted, #eee);
   padding: 2px 8px;
 }
-.statement {
-  white-space: pre-wrap;
-  line-height: 1.7;
-  padding: 20px 0;
-}
-.sample {
-  margin: 24px 0;
-}
-.sample h2 {
-  font-size: 1.1rem;
-}
-.sample-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
-.sample-grid > div {
-  min-width: 0;
-}
-.sample-grid h3 {
-  font-size: 0.9rem;
-}
-.sample pre {
-  padding: 14px;
-  overflow: auto;
-  background: var(--surface-muted);
-  border-radius: 6px;
-}
 .native-status {
   display: flex;
   gap: 14px;
@@ -281,9 +245,6 @@ watch(slug, () => void load())
   color: var(--muted);
 }
 @media (max-width: 600px) {
-  .sample-grid {
-    grid-template-columns: 1fr;
-  }
   .detail-header {
     align-items: flex-start;
     flex-direction: column;

@@ -109,7 +109,12 @@ function supportsCpp(p: Problem) {
   if (p.kind !== 'program') return false
   try {
     const v: unknown = JSON.parse(p.limits_json || '{}')
-    return !!v && typeof v === 'object' && !Array.isArray(v)
+    return (
+      !!v &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      (v as Record<string, unknown>).hasTestdata !== false
+    )
   } catch {
     return true
   }
@@ -281,7 +286,9 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       return fail(
         400,
         'invalid_problems',
-        `Problem ${slug} is unavailable for C++ testing`,
+        problem?.kind === 'program'
+          ? '这道题还没有测试数据'
+          : `Problem ${slug} is unavailable for C++ testing`,
       )
     labels.add(label.toLocaleLowerCase())
     slugs.add(slug.toLocaleLowerCase())
@@ -426,10 +433,14 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       }),
     )
     if (failed) throw new Error('source_write_failed')
-    const chosenIds = JSON.stringify(chosen.map((x) => x.problem.id))
+    const chosenCases = JSON.stringify(
+      Object.fromEntries(
+        chosen.map((x) => [x.problem.id, snapshots.get(x.problem.id)!.cases]),
+      ),
+    )
     const stmts = [
       env.DB.prepare(
-        `INSERT INTO batches(id,created_by,name,status,created_at,updated_at) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status IN ('queued','running') AND user_id!='__native_verify__') + ? <= 1000 AND NOT EXISTS(SELECT 1 FROM problems p JOIN json_each(?) selected ON selected.value=p.id WHERE p.hidden_at IS NOT NULL)`,
+        `INSERT INTO batches(id,created_by,name,status,created_at,updated_at) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status IN ('queued','running') AND user_id!='__native_verify__') + ? <= 1000 AND NOT EXISTS(SELECT 1 FROM problems p JOIN json_each(?) selected ON selected.key=p.id WHERE p.hidden_at IS NOT NULL OR p.cases_key!=selected.value OR json_extract(p.limits_json,'$.hasTestdata')=0)`,
       ).bind(
         id,
         actor.userId,
@@ -438,7 +449,7 @@ async function create(req: Request, env: Env, actor: Actor | null) {
         now,
         now,
         selected.length,
-        chosenIds,
+        chosenCases,
       ),
     ]
     for (const item of chosen) {

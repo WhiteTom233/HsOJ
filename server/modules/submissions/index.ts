@@ -1,6 +1,11 @@
 import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
 import { optimizations, standards } from '../../../shared/contracts/compiler'
+import {
+  flattenTestdata,
+  readTestdata,
+  scoreTestdata,
+} from '../../../shared/contracts/testdata'
 import { getActor } from '../auth/routes'
 
 const MAX_PENDING = 1000
@@ -31,7 +36,11 @@ const safeResult = (text: unknown) => {
   }
 }
 
-const summary = (row: Record<string, unknown>, source?: string, canDownload?: boolean) => ({
+const summary = (
+  row: Record<string, unknown>,
+  source?: string,
+  canDownload?: boolean,
+) => ({
   id: row.id,
   problem: row.problem_slug,
   problemTitle: row.problem_title,
@@ -75,15 +84,28 @@ async function readAuthorizedSubmission(
   id: string,
   actor: SubmissionActor,
   options: { sourceBytes: boolean },
-): Promise<{ row: Record<string, unknown>; source: string | ArrayBuffer } | null> {
+): Promise<{
+  row: Record<string, unknown>
+  source: string | ArrayBuffer
+} | null> {
   const row = await loadSubmissionDetail(env, id)
-  if (!canReadSubmission(row, actor) || typeof row!.source_key !== 'string') return null
+  if (!canReadSubmission(row, actor) || typeof row!.source_key !== 'string')
+    return null
   const object = await env.BUCKET.get(String(row!.source_key))
   const source = object
-    ? options.sourceBytes ? await object.arrayBuffer() : await object.text()
-    : options.sourceBytes ? null : ''
+    ? options.sourceBytes
+      ? await object.arrayBuffer()
+      : await object.text()
+    : options.sourceBytes
+      ? null
+      : ''
   const refreshed = await loadSubmissionDetail(env, id)
-  if (!canReadSubmission(refreshed, actor) || refreshed?.source_key !== row!.source_key || source === null) return null
+  if (
+    !canReadSubmission(refreshed, actor) ||
+    refreshed?.source_key !== row!.source_key ||
+    source === null
+  )
+    return null
   return { row: refreshed!, source }
 }
 
@@ -112,11 +134,7 @@ async function replayPractice(
   if (!row) return null
   if (row.hidden_at != null && !actor?.isOwner)
     return fail(404, 'not_found', 'Submission not found')
-  if (
-    row.user_id !== uid ||
-    row.scope !== 'practice' ||
-    row.batch_id != null
-  )
+  if (row.user_id !== uid || row.scope !== 'practice' || row.batch_id != null)
     return fail(404, 'not_found', 'Submission not found')
   return json({ submission: summary(row, await sourceFor(env, row)) })
 }
@@ -141,13 +159,9 @@ async function judgeOutput(
   try {
     const object = await env.BUCKET.get(casesKey)
     if (!object) return { verdict: 'JE', score: 0, cases: [] }
-    const tests: unknown = await object.json()
-    if (
-      !Array.isArray(tests) ||
-      tests.length === 0 ||
-      tests.some((test) => !test || typeof test.output !== 'string')
-    )
-      return { verdict: 'JE', score: 0, cases: [] }
+    const doc = readTestdata(await object.json())
+    const tests = flattenTestdata(doc)
+    if (tests.length === 0) return { verdict: 'JE', score: 0, cases: [] }
     const outputs =
       tests.length === 1 && typeof answer === 'string' ? [answer] : answer
     if (
@@ -163,10 +177,13 @@ async function judgeOutput(
     const judged = tests.map((test, i) => ({
       verdict: normalize(outputs[i]) === normalize(test.output) ? 'AC' : 'WA',
     }))
-    const passed = judged.filter((item) => item.verdict === 'AC').length
+    const score = scoreTestdata(
+      doc,
+      judged.map((item) => item.verdict === 'AC'),
+    ).score
     return {
-      verdict: passed === judged.length ? 'AC' : 'WA',
-      score: Math.floor((100 * passed) / judged.length),
+      verdict: score === 100 ? 'AC' : 'WA',
+      score,
       cases: judged,
     }
   } catch {
@@ -191,8 +208,19 @@ export async function handleSubmissions(
       return fail(400, 'bad_request', 'Invalid request body')
     }
 
-    if (Object.hasOwn(b, 'scope') || Object.hasOwn(b, 'contestId') || Object.hasOwn(b, 'contest_id') || new URL(req.url).searchParams.has('scope') || new URL(req.url).searchParams.has('contestId') || new URL(req.url).searchParams.has('contest_id'))
-      return fail(400, 'invalid_submission', 'Practice submissions do not accept scope or contest fields')
+    if (
+      Object.hasOwn(b, 'scope') ||
+      Object.hasOwn(b, 'contestId') ||
+      Object.hasOwn(b, 'contest_id') ||
+      new URL(req.url).searchParams.has('scope') ||
+      new URL(req.url).searchParams.has('contestId') ||
+      new URL(req.url).searchParams.has('contest_id')
+    )
+      return fail(
+        400,
+        'invalid_submission',
+        'Practice submissions do not accept scope or contest fields',
+      )
     const language = b.language
     const outputOnly = language === 'output-only'
     const standard =
@@ -263,6 +291,16 @@ export async function handleSubmissions(
     if (!problem) return fail(404, 'not_found', 'Problem not found')
     if (problem.hidden_at != null && !actor.isOwner)
       return fail(404, 'not_found', 'Problem not found')
+    try {
+      const limits = JSON.parse(String(problem.limits_json || '{}')) as Record<
+        string,
+        unknown
+      >
+      if (limits.hasTestdata === false)
+        return fail(400, 'testdata_missing', '这道题还没有测试数据')
+    } catch {
+      /* Older problem records do not carry the testdata marker. */
+    }
     if (outputOnly !== (problem.kind === 'output-only'))
       return fail(
         400,
@@ -299,8 +337,9 @@ export async function handleSubmissions(
       const inserted = await env.DB.prepare(
         `INSERT INTO submissions(id,user_id,problem_id,language,source_key,status,idempotency_key,idempotency_payload_hash,verdict,score,result_json,created_at,updated_at,max_attempts,standard,optimization,scope,batch_id,cases_key,limits_json)
          SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,3,?,?,'practice',NULL,?,?
-         WHERE ?='output-only' OR ((SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status='queued')<?
-           AND (SELECT COUNT(*) FROM submissions WHERE user_id=? AND language='cpp-native' AND status='queued')<?)`,
+         WHERE EXISTS(SELECT 1 FROM problems p WHERE p.id=? AND p.cases_key=? AND json_extract(p.limits_json,'$.hasTestdata') IS NOT 0)
+           AND (?='output-only' OR ((SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status='queued')<?
+           AND (SELECT COUNT(*) FROM submissions WHERE user_id=? AND language='cpp-native' AND status='queued')<?))`,
       )
         .bind(
           id,
@@ -320,6 +359,8 @@ export async function handleSubmissions(
           outputOnly ? '-O2' : optimization,
           casesKey,
           JSON.stringify(limitsSnapshot),
+          problem.id,
+          casesKey,
           language,
           MAX_PENDING,
           uid,
@@ -405,14 +446,33 @@ export async function handleSubmissions(
 
   if (path === '/api/submissions' && method === 'GET') {
     const url = new URL(req.url)
-    if (url.searchParams.has('scope') || url.searchParams.has('contestId') || url.searchParams.has('contest_id'))
-      return fail(400, 'invalid_scope', 'Only practice submissions are supported')
+    if (
+      url.searchParams.has('scope') ||
+      url.searchParams.has('contestId') ||
+      url.searchParams.has('contest_id')
+    )
+      return fail(
+        400,
+        'invalid_scope',
+        'Only practice submissions are supported',
+      )
     const rawOffset = url.searchParams.get('offset')
     const rawLimit = url.searchParams.get('limit')
-    const offset = rawOffset === null ? 0 : /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN
-    const limitValue = rawLimit === null ? 50 : /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limitValue) || limitValue < 1)
-      return fail(400, 'invalid_pagination', 'Offset and limit must be integers')
+    const offset =
+      rawOffset === null ? 0 : /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN
+    const limitValue =
+      rawLimit === null ? 50 : /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      !Number.isSafeInteger(limitValue) ||
+      limitValue < 1
+    )
+      return fail(
+        400,
+        'invalid_pagination',
+        'Offset and limit must be integers',
+      )
     const limit = Math.min(100, limitValue)
     const authorId = url.searchParams.get('authorId')
     const id = url.searchParams.get('id')
@@ -422,7 +482,10 @@ export async function handleSubmissions(
       filters.push('s.user_id=(SELECT u.auth_id FROM users u WHERE u.id=?)')
       binds.push(authorId)
     }
-    if (id) { filters.push('s.id=?'); binds.push(id) }
+    if (id) {
+      filters.push('s.id=?')
+      binds.push(id)
+    }
     const rows = await env.DB.prepare(
       `SELECT s.*,p.slug AS problem_slug,p.title AS problem_title
        FROM submissions s JOIN problems p ON p.id=s.problem_id
@@ -452,12 +515,9 @@ export async function handleSubmissions(
   }
   const sourceMatch = path.match(/^\/api\/submissions\/([\w-]+)\/source$/)
   if (sourceMatch && method === 'GET') {
-    const detail = await readAuthorizedSubmission(
-      env,
-      sourceMatch[1],
-      actor,
-      { sourceBytes: true },
-    )
+    const detail = await readAuthorizedSubmission(env, sourceMatch[1], actor, {
+      sourceBytes: true,
+    })
     if (!detail) return fail(404, 'not_found', 'Submission source not found')
     return new Response(detail.source as ArrayBuffer, {
       headers: {
