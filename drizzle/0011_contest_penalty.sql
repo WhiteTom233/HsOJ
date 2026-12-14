@@ -1,0 +1,3 @@
+ALTER TABLE contests
+  ADD COLUMN penalty_minutes INTEGER NOT NULL DEFAULT 20
+  CHECK (penalty_minutes BETWEEN 0 AND 525600);

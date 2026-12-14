@@ -1,0 +1,35 @@
+{
+  "name": "hsoj-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev-worker.mjs",
+    "build": "node scripts/build-worker.mjs",
+    "typecheck": "vue-tsc --noEmit",
+    "lint": "eslint . --ext .ts,.vue",
+    "format": "prettier --write .",
+    "test": "node --test tests/worker-integration.mjs",
+    "test:frontend": "vitest run",
+    "test:integration": "node --test tests/worker-integration.mjs",
+    "typecheck:server": "tsc --noEmit -p server/tsconfig.json"
+  },
+  "dependencies": {
+    "jszip": "^3.10.2",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0",
+    "wrangler": "^4.158.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.2",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "eslint": "^9.17.0",
+    "eslint-plugin-vue": "^9.32.0",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.18.0",
+    "vite": "^6.0.5",
+    "vitest": "^2.1.8",
+    "vue-tsc": "^2.2.0"
+  }
+}

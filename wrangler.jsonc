@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "hs-oj-local",
+  "main": "dist/server/index.js",
+  "compatibility_date": "2026-11-26",
+  "dev": {
+    "inspector_port": 9230
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "hs-oj-local",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "dist/drizzle"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "BUCKET", "bucket_name": "hs-oj-local" }
+  ]
+}
