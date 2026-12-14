@@ -12,12 +12,14 @@ let worker, db, env
 class MemoryBucket {
   objects = new Map()
   async put(key, value) {
-    this.objects.set(key, typeof value === 'string' ? value : new TextDecoder().decode(value))
+    this.objects.set(key, typeof value === 'string' ? value : new Uint8Array(value))
   }
   async get(key) {
     if (!this.objects.has(key)) return null
     const value = this.objects.get(key)
-    return { text: async () => value, json: async () => JSON.parse(value), arrayBuffer: async () => new TextEncoder().encode(value).buffer }
+    const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value
+    const text = typeof value === 'string' ? value : new TextDecoder().decode(bytes)
+    return { body: bytes, size: bytes.byteLength, text: async () => text, json: async () => JSON.parse(text), arrayBuffer: async () => bytes.slice().buffer }
   }
   async head(key) { return this.objects.has(key) ? {} : null }
   async delete(key) { this.objects.delete(key) }
@@ -90,6 +92,9 @@ test('retirement migration preserves practice data schema and removes retired ta
   assert.equal(submissionColumns.includes('contest_id'), false)
   assert.equal(submissionColumns.includes('scope'), true)
   assert.equal(submissionColumns.includes('batch_id'), true)
+  const problemColumns = db.prepare('PRAGMA table_info(problems)').all().map((x) => x.name)
+  assert.equal(problemColumns.includes('hidden_at'), false)
+  assert.equal(problemColumns.includes('hidden_by'), false)
   for (const table of ['contests', 'contest_batches', 'drive_entries', 'drive_shares', 'drive_uploads', 'personal_pastes', 'access_defaults'])
     assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table), undefined)
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='problems'").get())
@@ -146,29 +151,30 @@ test('owner actor, author restrictions, discussion and problem moderation follow
   assert.equal('sampleCases' in publicProblem.data.problem, false)
   assert.equal('samples' in publicProblem.data.problem, false)
   assert.equal(publicProblem.data.problem.hasTestdata, true)
-  assert.equal((await call('/api/problems/author-problem/edit', { user })).response.status, 404)
+  assert.equal(createdProblem.data.problem.canEdit, true)
+  assert.equal((await call('/api/problems/author-problem/edit', { user })).response.status, 200)
   const editView = await call('/api/problems/author-problem/edit', { user: 'site-owner', owner: true })
   assert.equal(editView.response.status, 200)
   assert.deepEqual(editView.data.problem.testdata, makeTestdata())
-  assert.equal((await call('/api/problems/author-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1 } })).response.status, 403)
+  assert.equal((await call('/api/problems/author-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, created_by: 'site-owner', shared_with: ['stranger'] } })).response.status, 400)
   assert.equal((await call('/api/problems/author-problem/delete', { method: 'POST', user, body: {} })).response.status, 403)
   const oldKey = db.prepare('SELECT cases_key FROM problems WHERE slug=?').get('author-problem').cases_key
-  const edited = await call('/api/problems/author-problem/edit', { method: 'POST', user: 'site-owner', owner: true, body: { ...editProblemBody('Owner title'), revision: 1, testdata: makeTestdata('y\n', 'new-private-answer') } })
+  const edited = await call('/api/problems/author-problem/edit', { method: 'POST', user, body: { ...editProblemBody('Author title'), revision: 1, testdata: makeTestdata('y\n', 'new-private-answer') } })
   assert.equal(edited.response.status, 200)
-  assert.equal(edited.data.problem.title, 'Owner title')
+  assert.equal(edited.data.problem.title, 'Author title')
   assert.equal(edited.data.problem.revision, 2)
   assert.equal('testdata' in edited.data.problem, false)
   assert.equal(JSON.stringify((await call('/api/problems/author-problem')).data).includes('new-private-answer'), false)
   assert.equal(env.BUCKET.objects.has(oldKey), false)
   assert.deepEqual((await call('/api/problems/author-problem/edit', { user: 'site-owner', owner: true })).data.problem.testdata, makeTestdata('y\n', 'new-private-answer'))
   assert.equal((await call('/api/problems/author-problem/edit', { method: 'POST', user: 'site-owner', owner: true, body: { ...editProblemBody('Stale title'), revision: 1 } })).response.status, 409)
-  const malformed = await call('/api/problems/author-problem/edit', { method: 'POST', user: 'site-owner', owner: true, body: { ...editProblemBody(), revision: 2, testdata: { ...makeTestdata(), groups: [] } } })
+  const malformed = await call('/api/problems/author-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 2, testdata: { ...makeTestdata(), groups: [] } } })
   assert.equal(malformed.response.status, 400)
   for (const invalidTestdata of [
     { ...makeTestdata(), files: [{ path: '../escape.in', content: 'x' }, { path: 'cases/1.out', content: 'y' }] },
     { ...makeTestdata(), files: [{ path: 'cases/1.in', content: 'x' }, { path: 'cases/1.IN', content: 'y' }] },
     { ...makeTestdata(), files: Array.from({ length: 1101 }, (_, i) => ({ path: `c/${i}.in`, content: '' })) },
-    { ...makeTestdata(), files: [{ path: 'cases/1.in', content: 'x'.repeat(4 * 1024 * 1024) }, { path: 'cases/1.out', content: 'y'.repeat(4 * 1024 * 1024 + 1) }] },
+    { ...makeTestdata(), files: [{ path: 'cases/1.in', content: '', chunks: Array.from({ length: 256 }, () => ({ id: '123e4567-e89b-42d3-a456-426614174000', bytes: 4 * 1024 * 1024 })) }, { path: 'cases/1.out', content: 'x' }] },
     { ...makeTestdata(), files: [{ path: 'cases/1.in', content: 'x' }, { path: 'cases/1.out', content: 'y' }], groups: [{ ...makeTestdata().groups[0], cases: Array.from({ length: 501 }, () => ({ input: 'cases/1.in', output: 'cases/1.out' })) }] },
     { ...makeTestdata(), groups: [{ ...makeTestdata().groups[0], timeMs: 49 }] },
     { ...makeTestdata(), groups: [{ ...makeTestdata().groups[0], cases: [{ input: 'cases/1.in', output: 'cases/1.out', memoryMb: 513 }] }] },
@@ -178,7 +184,7 @@ test('owner actor, author restrictions, discussion and problem moderation follow
   assert.equal((await call('/api/problems', { method: 'POST', user, body: { ...problemBody('split-format'), samples: [{ input: 'example', output: 'example' }], cases: [{ input: 'x', output: 'y' }] } })).response.status, 400)
   assert.equal((await call('/api/problems', { method: 'POST', user, body: { ...problemBody('attachment-format'), attachments: [{ name: 'sample.in', content: 'x' }] } })).response.status, 400)
   const noCases = { files: [], groups: [{ id: 'g1', name: 'Empty', score: 100, mode: 'sum', dependsOn: [], cases: [] }], subtasks: false }
-  const emptied = await call('/api/problems/author-problem/edit', { method: 'POST', user: 'site-owner', owner: true, body: { ...editProblemBody(), revision: 2, testdata: noCases } })
+  const emptied = await call('/api/problems/author-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 2, testdata: noCases } })
   assert.equal(emptied.response.status, 200)
   assert.equal(emptied.data.problem.hasTestdata, false)
   assert.equal((await call('/api/submissions', { method: 'POST', user, body: { problem: 'author-problem', language: 'cpp-native', source: 'int main(){}' } })).response.status, 400)
@@ -186,6 +192,41 @@ test('owner actor, author restrictions, discussion and problem moderation follow
   assert.equal((await call('/api/problems/author-problem')).response.status, 404)
   assert.equal((await call('/api/problems/author-problem/edit', { user: 'site-owner', owner: true })).response.status, 404)
   assert.equal((await call(`/api/discussions/${postId}/delete`, { method: 'POST', user: 'site-owner', owner: true, body: {} })).response.status, 200)
+})
+
+
+test('problem edit permissions follow creator and owner without sharing or visibility controls', async () => {
+  const slug = 'permission-regression'
+  const testdata = { ...makeTestdata(), folders: ['cases', 'empty'] }
+  const spoofedCreate = await call('/api/problems', { method: 'POST', user: 'perm-author', body: { ...problemBody(slug), testdata, created_by: 'site-owner', shared_with: ['perm-stranger'] } })
+  assert.equal(spoofedCreate.response.status, 400)
+  const created = await call('/api/problems', { method: 'POST', user: 'perm-author', body: { ...problemBody(slug), testdata } })
+  assert.equal(created.response.status, 201)
+  assert.equal(created.data.problem.canEdit, true)
+  assert.equal('hidden' in created.data.problem, false)
+  assert.equal((await call('/api/problems')).data.problems.some((problem) => problem.slug === slug), true)
+  assert.equal((await call(`/api/problems/${slug}`, { user: 'perm-stranger' })).data.problem.canEdit, false)
+  assert.equal((await call(`/api/problems/${slug}/edit`, { user: 'perm-stranger' })).response.status, 404)
+  assert.equal((await call(`/api/problems/${slug}/edit`, { method: 'POST', user: 'perm-stranger', body: { ...editProblemBody(), revision: 1 } })).response.status, 403)
+  assert.equal((await call(`/api/problems/${slug}/edit`)).response.status, 404)
+  assert.equal((await call(`/api/problems/${slug}/edit`, { method: 'POST', body: { ...editProblemBody(), revision: 1 } })).response.status, 401)
+  const creatorView = await call(`/api/problems/${slug}/edit`, { user: 'perm-author' })
+  assert.equal(creatorView.response.status, 200)
+  assert.deepEqual(creatorView.data.problem.testdata.folders, ['cases', 'empty'])
+  const invalidFolders = { ...testdata, folders: ['cases', 'cases/1.in/subdir'] }
+  assert.equal((await call(`/api/problems/${slug}/edit`, { method: 'POST', user: 'perm-author', body: { ...editProblemBody(), revision: 1, testdata: invalidFolders } })).response.status, 400)
+  const invalidTimestamp = { ...testdata, files: testdata.files.map((file, index) => index ? file : { ...file, createdAt: 'not-a-timestamp' }) }
+  assert.equal((await call(`/api/problems/${slug}/edit`, { method: 'POST', user: 'perm-author', body: { ...editProblemBody(), revision: 1, testdata: invalidTimestamp } })).response.status, 400)
+  const spoof = await call(`/api/problems/${slug}/edit`, { method: 'POST', user: 'perm-author', body: { ...editProblemBody('Spoof attempt'), revision: 1, created_by: 'site-owner', shared_with: ['perm-stranger'] } })
+  assert.equal(spoof.response.status, 400)
+  const authorEdit = await call(`/api/problems/${slug}/edit`, { method: 'POST', user: 'perm-author', body: { ...editProblemBody('Creator edit'), revision: 1, testdata } })
+  assert.equal(authorEdit.response.status, 200)
+  assert.equal(authorEdit.data.problem.title, 'Creator edit')
+  assert.equal((await call(`/api/problems/${slug}/edit`, { user: 'site-owner', owner: true })).response.status, 200)
+  assert.equal((await call(`/api/problems/${slug}/delete`, { method: 'POST', user: 'perm-author', body: {} })).response.status, 403)
+  assert.equal((await call(`/api/problems/${slug}/visibility`, { method: 'POST', user: 'site-owner', owner: true, body: { hidden: true } })).response.status, 404)
+  assert.equal((await call('/api/problems/a-plus-b/edit', { user: 'perm-author' })).response.status, 404)
+  assert.equal((await call(`/api/problems/${slug}/delete`, { method: 'POST', user: 'site-owner', owner: true, body: {} })).response.status, 200)
 })
 
 test('problem edits repoint pending practice and batch data before old objects are removed; hard delete cleans dependents', async () => {
@@ -388,4 +429,191 @@ test('hard deleting one problem preserves unrelated batch entries, submissions, 
   assert.equal(env.BUCKET.objects.has(removedProgram.source_key), false)
   assert.equal(env.BUCKET.objects.has(survivorProgram.source_key), true)
   assert.equal((await call(`/api/problems/${slugs[1]}/delete`, { method: 'POST', user: 'site-owner', owner: true, body: {} })).response.status, 200)
+})
+
+
+test('problem data chunks are byte exact and accessible only after authorized attachment', async () => {
+  const user = 'chunk-author'
+  assert.equal((await call('/api/problem-data', { method: 'POST', body: { data: 'eA==' } })).response.status, 401)
+  const uploaded = await call('/api/problem-data', { method: 'POST', user, body: { data: 'AP+A' } })
+  assert.equal(uploaded.response.status, 201, JSON.stringify(uploaded.data))
+  assert.deepEqual(uploaded.data, { id: uploaded.data.id, bytes: 3 })
+  const id = uploaded.data.id
+  const problem = await call('/api/problems', { method: 'POST', user, body: problemBody('chunk-authorization') })
+  assert.equal(problem.response.status, 201, JSON.stringify(problem.data))
+  const manifest = { files: [{ path: 'cases/1.in', content: '', chunks: [{ id, bytes: 3 }] }, { path: 'cases/1.out', content: 'ok' }], groups: [{ id: 'g1', name: 'Basic', score: 100, mode: 'sum', dependsOn: [], cases: [{ input: 'cases/1.in', output: 'cases/1.out' }] }], subtasks: false }
+  const edited = await call('/api/problems/chunk-authorization/edit', { method: 'POST', user: 'other-author', body: { ...editProblemBody(), revision: 1, testdata: manifest } })
+  assert.equal(edited.response.status, 403)
+  const forged = structuredClone(manifest); forged.files[0].chunks[0].bytes = 4
+  assert.equal((await call('/api/problems/chunk-authorization/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata: forged } })).response.status, 400)
+  const otherProblem = await call('/api/problems', { method: 'POST', user: 'other-author', body: problemBody('other-chunk-authorization') })
+  assert.equal(otherProblem.response.status, 201)
+  assert.equal((await call('/api/problems/other-chunk-authorization/edit', { method: 'POST', user: 'other-author', body: { ...editProblemBody(), revision: 1, testdata: manifest } })).response.status, 400)
+  const attached = await call('/api/problems/chunk-authorization/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata: manifest } })
+  assert.equal(attached.response.status, 200, JSON.stringify(attached.data))
+  const ownerPart = await worker.fetch(request(`/api/problem-data/${id}`, { user }), env)
+  assert.equal(ownerPart.status, 200)
+  assert.deepEqual(new Uint8Array(await ownerPart.arrayBuffer()), new Uint8Array([0, 255, 128]))
+  assert.equal((await worker.fetch(request(`/api/problem-data/${id}`, { user: 'stranger' }), env)).status, 404)
+  const ownerAccess = await worker.fetch(request(`/api/problem-data/${id}`, { user: 'site-owner', owner: true }), env)
+  assert.equal(ownerAccess.status, 200)
+  assert.equal((await call('/api/problems/chunk-authorization/delete', { method: 'POST', user: 'site-owner', owner: true, body: {} })).response.status, 200)
+  assert.equal(db.prepare('SELECT 1 FROM testdata_parts WHERE id=?').get(id), undefined)
+})
+
+test('practice and batch submissions accept exactly 100 KiB UTF-8 sources and reject one byte over', async () => {
+  const problem = await call('/api/problems', { method: 'POST', user: 'size-problem-owner', body: problemBody('source-limit') })
+  assert.equal(problem.response.status, 201)
+  const exact = 'a'.repeat(102400)
+  const over = 'a'.repeat(102399) + 'é'
+  const exactPractice = await call('/api/submissions', { method: 'POST', user: 'size-practice', headers: { 'idempotency-key': 'source-exact' }, body: { problem: 'source-limit', language: 'cpp-native', source: exact } })
+  assert.equal(exactPractice.response.status, 201)
+  const overPractice = await call('/api/submissions', { method: 'POST', user: 'size-practice-over', body: { problem: 'source-limit', language: 'cpp-native', source: over } })
+  assert.equal(overPractice.response.status, 400)
+  const makeBatch = source => ({ name: 'Source boundary', problems: [{ slug: 'source-limit', label: 'A' }], programs: [{ name: 'Entrant', label: 'A', path: 'entrant.cpp', source }], skipped: [] })
+  const exactBatch = await call('/api/batches', { method: 'POST', user: 'size-batch', body: makeBatch(exact) })
+  assert.equal(exactBatch.response.status, 201, JSON.stringify(exactBatch.data))
+  const overBatch = await call('/api/batches', { method: 'POST', user: 'size-batch-over', body: makeBatch(over) })
+  assert.equal(overBatch.response.status, 400)
+})
+
+test('multipart batch upload appends pages, finalizes once, and enforces path and actor rules', async () => {
+  const createdProblem = await call('/api/problems', { method: 'POST', user: 'multipart-problem-owner', body: problemBody('multipart-problem') })
+  assert.equal(createdProblem.response.status, 201)
+  const firstPage = await call('/api/batches', { method: 'POST', user: 'multipart-author', body: {
+    name: 'Multipart batch', problems: [{ slug: 'multipart-problem', label: 'A' }],
+    programs: [{ name: 'One', label: 'A', path: 'one.cpp', source: 'int main(){}' }], skipped: [], more: true,
+  } })
+  assert.equal(firstPage.response.status, 201, JSON.stringify(firstPage.data))
+  const id = firstPage.data.batch.id
+  assert.equal((await call(`/api/batches/${id}/cancel-upload`, { method: 'POST', user: 'multipart-stranger', body: {} })).response.status, 404)
+  assert.equal((await call(`/api/batches/${id}/append`, { method: 'POST', user: 'multipart-stranger', body: { programs: [{ name: 'Two', label: 'A', path: 'two.cpp', source: 'int main(){}' }], more: false } })).response.status, 404)
+  const firstSource = db.prepare('SELECT source_key FROM batch_programs WHERE batch_id=?').get(id).source_key
+  const finished = await call(`/api/batches/${id}/append`, { method: 'POST', user: 'multipart-author', body: { programs: [{ name: 'Two', label: 'A', path: 'two.cpp', source: 'int main(){}' }], more: false } })
+  assert.equal(finished.response.status, 200, JSON.stringify(finished.data))
+  const row = db.prepare('SELECT entrant_count,test_count,uploading FROM batches WHERE id=?').get(id)
+  assert.equal(row.entrant_count, 2)
+  assert.equal(row.test_count, 2)
+  assert.equal(row.uploading, 0)
+  assert.equal((await call(`/api/batches/${id}/cancel-upload`, { method: 'POST', user: 'multipart-author', body: {} })).response.status, 404)
+  assert.equal((await call(`/api/batches/${id}/append`, { method: 'POST', user: 'multipart-author', body: { programs: [{ name: 'Three', label: 'A', path: 'three.cpp', source: 'int main(){}' }], more: false } })).response.status, 409)
+  const cancelStart = await call('/api/batches', { method: 'POST', user: 'cancel-owner', body: { name: 'Cancel upload', problems: [{ slug: 'multipart-problem', label: 'A' }], programs: [{ name: 'Temporary', label: 'A', path: 'temporary.cpp', source: 'int main(){}' }], skipped: [], more: true } })
+  assert.equal(cancelStart.response.status, 201)
+  const cancelId = cancelStart.data.batch.id
+  const cancelSource = db.prepare('SELECT source_key FROM batch_programs WHERE batch_id=?').get(cancelId).source_key
+  assert.equal((await call(`/api/batches/${cancelId}/cancel-upload`, { method: 'POST', user: 'other-user', body: {} })).response.status, 404)
+  assert.equal((await call(`/api/batches/${cancelId}/cancel-upload`, { method: 'POST', user: 'cancel-owner', body: {} })).response.status, 200)
+  assert.equal(env.BUCKET.objects.has(cancelSource), false)
+  const limitStart = await call('/api/batches', { method: 'POST', user: 'limit-owner', body: { name: 'Limit upload', problems: [{ slug: 'multipart-problem', label: 'A' }], programs: [{ name: 'Limit one', label: 'A', path: 'limit-one.cpp', source: 'int main(){}' }], skipped: [], more: true } })
+  assert.equal(limitStart.response.status, 201)
+  const limitId = limitStart.data.batch.id
+  db.prepare('UPDATE batches SET entrant_count=999999,test_count=9999999999 WHERE id=?').run(limitId)
+  const boundaryAppend = await call(`/api/batches/${limitId}/append`, { method: 'POST', user: 'limit-owner', body: { programs: [{ name: 'Limit two', label: 'A', path: 'limit-two.cpp', source: 'int main(){}' }], more: true } })
+  assert.equal(boundaryAppend.response.status, 200, JSON.stringify(boundaryAppend.data))
+  db.prepare('UPDATE batches SET entrant_count=1000000,test_count=10000000000 WHERE id=?').run(limitId)
+  assert.equal((await call(`/api/batches/${limitId}/append`, { method: 'POST', user: 'limit-owner', body: { programs: [{ name: 'Limit three', label: 'A', path: 'limit-three.cpp', source: 'int main(){}' }], more: false } })).response.status, 400)
+  const duplicateStart = await call('/api/batches', { method: 'POST', user: 'multipart-author-2', body: {
+    name: 'Duplicate path', problems: [{ slug: 'multipart-problem', label: 'A' }],
+    programs: [{ name: 'Alpha', label: 'A', path: 'same.cpp', source: 'int main(){}' }], skipped: [], more: true,
+  } })
+  assert.equal(duplicateStart.response.status, 201)
+  assert.equal((await call(`/api/batches/${duplicateStart.data.batch.id}/append`, { method: 'POST', user: 'multipart-author-2', body: { programs: [{ name: 'Beta', label: 'A', path: 'SAME.cpp', source: 'int main(){}' }], more: false } })).response.status, 400)
+})
+
+
+test('multipart batch pagination keeps all 101 entrants, ranks ties, and searches across pages', async () => {
+  const names = Array.from({ length: 101 }, (_, i) => `Paged Entrant ${String(i + 1).padStart(3, '0')}`)
+  const makePrograms = (start, count) => names.slice(start, start + count).map((name, i) => ({ name, label: 'A', path: `entrant-${start + i + 1}.cpp`, source: 'int main(){}' }))
+  const start = await call('/api/batches', { method: 'POST', user: 'paging-owner', body: { name: 'Page all entrants', problems: [{ slug: 'multipart-problem', label: 'A' }], programs: makePrograms(0, 50), skipped: [], more: true } })
+  assert.equal(start.response.status, 201, JSON.stringify(start.data))
+  const id = start.data.batch.id
+  const second = await call(`/api/batches/${id}/append`, { method: 'POST', user: 'paging-owner', body: { programs: makePrograms(50, 50), more: true } })
+  assert.equal(second.response.status, 200, JSON.stringify(second.data))
+  const third = await call(`/api/batches/${id}/append`, { method: 'POST', user: 'paging-owner', body: { programs: makePrograms(100, 1), more: false } })
+  assert.equal(third.response.status, 200, JSON.stringify(third.data))
+  const page1 = await call(`/api/batches/${id}?page=1`, { user: 'paging-owner' })
+  const page2 = await call(`/api/batches/${id}?page=2`, { user: 'paging-owner' })
+  assert.equal(page1.data.rows.length, 100)
+  assert.equal(page2.data.rows.length, 1)
+  assert.equal(page1.data.entrantTotal, 101)
+  assert.equal(page2.data.entrantTotal, 101)
+  assert.ok(page1.data.rows.every(row => row.rank === 1))
+  assert.equal(page1.data.progress[0].total, 101)
+  assert.equal(page2.data.progress[0].total, 101)
+  const searched = await call(`/api/batches/${id}?q=Paged%20Entrant%20101`, { user: 'paging-owner' })
+  assert.equal(searched.data.entrantTotal, 1)
+  assert.equal(searched.data.rows.length, 1)
+  assert.equal(searched.data.rows[0].name, names[100])
+})
+
+test('large chunk-backed testdata exceeds 8 MiB, validates actual chunk bytes, and cleans unreferenced parts', async () => {
+  const user = 'large-chunk-author'
+  const chunkBytes = 4 * 1024 * 1024
+  const encoded = Buffer.alloc(chunkBytes, 0x61).toString('base64')
+  const uploaded = await call('/api/problem-data', { method: 'POST', user, body: { data: encoded } })
+  assert.equal(uploaded.response.status, 201, JSON.stringify(uploaded.data))
+  assert.equal(uploaded.data.bytes, chunkBytes)
+  const id = uploaded.data.id
+  const problem = await call('/api/problems', { method: 'POST', user, body: problemBody('large-chunk-problem') })
+  assert.equal(problem.response.status, 201, JSON.stringify(problem.data))
+  const files = [1, 2, 3].map(n => ({ path: `cases/${n}.in`, content: '', chunks: [{ id, bytes: chunkBytes }] }))
+  files.push({ path: 'cases/1.out', content: 'ok' })
+  const testdata = { files, groups: [{ id: 'g1', name: 'Large', score: 100, mode: 'sum', dependsOn: [], cases: [{ input: 'cases/1.in', output: 'cases/1.out' }, { input: 'cases/2.in', output: 'cases/1.out' }, { input: 'cases/3.in', output: 'cases/1.out' }] }], subtasks: false }
+  const edited = await call('/api/problems/large-chunk-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata } })
+  assert.equal(edited.response.status, 200, JSON.stringify(edited.data))
+  const partKey = `testdata-parts/${id}`
+  assert.equal(env.BUCKET.objects.get(partKey).byteLength, chunkBytes)
+  const accessible = await worker.fetch(request(`/api/problem-data/${id}`, { user }), env)
+  assert.equal(accessible.status, 200)
+  assert.equal(Number(accessible.headers.get('content-length')), chunkBytes)
+  assert.equal((await accessible.arrayBuffer()).byteLength, chunkBytes)
+  const badUpload = await call('/api/problem-data', { method: 'POST', user, body: { data: Buffer.alloc(chunkBytes + 1, 0x61).toString('base64') } })
+  assert.equal(badUpload.response.status, 400)
+  const forged = structuredClone(testdata)
+  forged.files[0].chunks[0].bytes = chunkBytes - 1
+  assert.equal((await call('/api/problems/large-chunk-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 2, testdata: forged } })).response.status, 400)
+  const oversized = structuredClone(testdata)
+  oversized.files[0].chunks = Array.from({ length: 256 }, (_, i) => ({ id, bytes: chunkBytes }))
+  oversized.files.push({ path: 'cases/extra.in', content: 'x' })
+  assert.equal((await call('/api/problems/large-chunk-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 2, testdata: oversized } })).response.status, 400)
+  const noChunkRefs = { files: [{ path: 'cases/1.in', content: 'x' }, { path: 'cases/1.out', content: 'ok' }], groups: [{ id: 'g1', name: 'Small', score: 100, mode: 'sum', dependsOn: [], cases: [{ input: 'cases/1.in', output: 'cases/1.out' }] }], subtasks: false }
+  const removed = await call('/api/problems/large-chunk-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 2, testdata: noChunkRefs } })
+  assert.equal(removed.response.status, 200, JSON.stringify(removed.data))
+  assert.equal(env.BUCKET.objects.has(partKey), false)
+  assert.equal(db.prepare('SELECT 1 FROM testdata_parts WHERE id=?').get(id), undefined)
+})
+
+test('native claim expands large chunk-backed cases into plain JSON tests', async () => {
+  const user = 'chunk-claim-author'
+  const chunkBytes = 4 * 1024 * 1024
+  const data = Buffer.alloc(chunkBytes, 0x78).toString('base64')
+  const uploaded = await call('/api/problem-data', { method: 'POST', user, body: { data } })
+  assert.equal(uploaded.response.status, 201, JSON.stringify(uploaded.data))
+  const id = uploaded.data.id
+  const created = await call('/api/problems', { method: 'POST', user, body: problemBody('chunk-claim-problem') })
+  assert.equal(created.response.status, 201, JSON.stringify(created.data))
+  const chunks = Array.from({ length: 5 }, () => ({ id, bytes: chunkBytes }))
+  const testdata = { files: [{ path: 'large.in', content: '', chunks }, { path: 'large.out', content: 'answer\n' }], groups: [{ id: 'g1', name: 'Large', score: 100, mode: 'sum', dependsOn: [], cases: [{ input: 'large.in', output: 'large.out' }] }], subtasks: false }
+  const saved = await call('/api/problems/chunk-claim-problem/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata } })
+  assert.equal(saved.response.status, 200, JSON.stringify(saved.data))
+  const practice = await call('/api/submissions', { method: 'POST', user: 'chunk-claim-runner', body: { problem: 'chunk-claim-problem', language: 'cpp-native', source: 'int main(){}' } })
+  assert.equal(practice.response.status, 201, JSON.stringify(practice.data))
+  db.prepare('UPDATE submissions SET created_at=? WHERE id=?').run('1999-01-01T00:00:00.000Z', practice.data.submission.id)
+  let claimed
+  for (let attempt = 0; attempt < 50; attempt++) {
+    claimed = await nativeCall('poll', pollBody)
+    assert.equal(claimed.response.status, 200)
+    if (claimed.data.job?.id === practice.data.submission.id) break
+    if (claimed.data.job) await nativeCall('finish', { id: claimed.data.job.id, leaseToken: claimed.data.job.leaseToken, result: { verdict: 'AC', score: 100, cases: claimed.data.job.tests.map(() => ({ verdict: 'AC', timeMs: 1 })) } })
+  }
+  assert.ok(claimed.data.job)
+  assert.equal(claimed.data.job.id, practice.data.submission.id)
+  assert.deepEqual(Object.keys(claimed.data), ['job'])
+  const test = claimed.data.job.tests[0]
+  assert.deepEqual(Object.keys(test).sort(), ['expected', 'input'])
+  assert.equal(Buffer.byteLength(test.input, 'utf8'), 5 * chunkBytes)
+  assert.equal(test.input, 'x'.repeat(5 * chunkBytes))
+  assert.equal(test.expected, 'answer\n')
+  assert.equal(JSON.stringify(claimed.data.job).includes(id), false)
+  assert.equal(JSON.stringify(claimed.data.job).includes('chunks'), false)
 })

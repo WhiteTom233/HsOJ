@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import { MAX_SOURCE_BYTES } from '../../shared/contracts/limits'
 import {
   standards,
   optimizations,
@@ -167,8 +168,8 @@ async function selectSourceFile(event: Event) {
     error.value = '请选择 .cpp 源代码文件。'
     return
   }
-  if (file.size > 32 * 1024) {
-    error.value = '源代码文件不能超过 32 KiB。'
+  if (file.size > MAX_SOURCE_BYTES) {
+    error.value = '源代码文件不能超过 100 KiB。'
     return
   }
   try {
@@ -275,7 +276,7 @@ onUnmounted(() => {
               accept=".cpp,text/x-c++src,text/plain"
               @change="selectSourceFile"
             /><small>{{
-              sourceFileName || '选择一个 .cpp 文件（最大 32 KiB）'
+              sourceFileName || '选择一个 .cpp 文件（最大 100 KiB）'
             }}</small></label
           >
           <p class="muted">

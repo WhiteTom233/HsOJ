@@ -42,16 +42,69 @@ describe('testdata contract', () => {
     expect(
       validateTestdata({ ...doc, groups: [{ ...doc.groups[0], timeMs: 99 }] }),
     ).toContain('时间限制')
+    expect(() => readTestdata([{ input: 1, output: 'x' }])).toThrow()
+  })
+
+  it('validates chunk descriptors and enforces the 1 GiB file and aggregate limits', () => {
+    const doc = fromLegacyCases([{ input: 'a', output: 'b' }])
+    const referenced = doc.files
+    const emptyDoc = {
+      ...doc,
+      files: [],
+      groups: [{ ...doc.groups[0], cases: [] }],
+    }
+    const oneGiB = {
+      id: '123e4567-e89b-42d3-a456-426614174000',
+      bytes: 4 * 1024 * 1024,
+    }
+    const fullFile = {
+      path: 'large.in',
+      content: '',
+      chunks: Array.from({ length: 256 }, () => oneGiB),
+    }
+    expect(validateTestdata({ ...emptyDoc, files: [fullFile] })).toBeNull()
+    expect(
+      validateTestdata({
+        ...emptyDoc,
+        files: [fullFile, { path: 'extra.in', content: 'x' }],
+      }),
+    ).toContain('总大小')
+    expect(
+      validateTestdata({
+        ...doc,
+        files: [{ ...fullFile, chunks: [...fullFile.chunks, oneGiB] }],
+      }),
+    ).toContain('分块描述')
     expect(
       validateTestdata({
         ...doc,
         files: [
-          { ...doc.files[0], content: 'x'.repeat(8 * 1024 * 1024 + 1) },
-          doc.files[1],
+          { path: 'bad.in', content: '', chunks: [{ id: 'bad-id', bytes: 1 }] },
         ],
       }),
-    ).toContain('超过 8 MiB')
-    expect(() => readTestdata([{ input: 1, output: 'x' }])).toThrow()
+    ).toContain('分块描述')
+    expect(
+      validateTestdata({
+        ...doc,
+        files: [
+          { path: 'bad.in', content: '', chunks: [{ ...oneGiB, bytes: 0 }] },
+        ],
+      }),
+    ).toContain('分块描述')
+    expect(
+      validateTestdata({
+        ...doc,
+        files: [{ path: 'bad.in', content: 'x', chunks: [oneGiB] }],
+      }),
+    ).toContain('分块内容')
+    expect(
+      validateTestdata({
+        ...emptyDoc,
+        files: [
+          { path: 'inline.in', content: 'x'.repeat(8 * 1024 * 1024 + 1) },
+        ],
+      }),
+    ).toBeNull()
   })
 
   it('awards partial sum scores and gates dependent subtasks', () => {

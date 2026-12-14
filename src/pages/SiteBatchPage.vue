@@ -3,6 +3,12 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { apiRequest } from '../sites/api'
 import {
+  MAX_SOURCE_BYTES,
+  MAX_BATCH_ENTRANTS,
+  MAX_BATCH_TESTS,
+  BATCH_PAGE_PROGRAMS,
+} from '../../shared/contracts/limits'
+import {
   defaultBatchAlias,
   inferBatchFiles,
   safeArchivePath,
@@ -14,9 +20,10 @@ type Problem = {
   slug: string
   title: string
   kind?: string
-  hidden?: boolean
   label?: string
   points?: number
+  caseCount?: number
+  limits?: { caseCount?: number }
 }
 type Batch = {
   id: string
@@ -83,6 +90,10 @@ const q = ref(''),
   nextOffset = ref<number | null>(null),
   selected = ref<Problem[]>([]),
   aliases = ref<Record<string, string>>({})
+const previewPage = ref(1)
+const detailPage = ref(1),
+  entrantTotal = ref(0)
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 const name = ref(''),
   entries = ref<Array<{ path: string; source: string }>>([]),
   programs = ref<BatchProgram[]>([]),
@@ -114,15 +125,8 @@ let timer: ReturnType<typeof setInterval> | undefined
 let pollLock = false
 let refreshPending = false
 let generation = 0
-const sourceLimit = 8 * 1024 * 1024
 function addImportSkip(skip: BatchSkip) {
   if (importSkips.value.length < 500) importSkips.value.push(skip)
-}
-function sourceBytes() {
-  return entries.value.reduce(
-    (sum, e) => sum + new TextEncoder().encode(e.source).byteLength,
-    0,
-  )
 }
 function readCapped(
   entry: { internalStream: (type: 'uint8array') => unknown },
@@ -146,16 +150,10 @@ function readCapped(
         return
       }
       length += value.byteLength
-      if (length > 262144 || sourceBytes() + length > sourceLimit) {
+      if (length > MAX_SOURCE_BYTES) {
         oversized = true
         stream.pause()
-        stream._worker.error(
-          new Error(
-            length > 262144
-              ? '源码实际解压后超过 256 KiB'
-              : '本批源码累计超过 8 MiB',
-          ),
-        )
+        stream._worker.error(new Error('单个源码超过 100 KiB'))
         stream.resume()
         return
       }
@@ -166,13 +164,7 @@ function readCapped(
     )
     stream.on('end', () => {
       if (oversized) {
-        reject(
-          new Error(
-            length > 262144
-              ? '源码实际解压后超过 256 KiB'
-              : '本批源码累计超过 8 MiB',
-          ),
-        )
+        reject(new Error('单个源码超过 100 KiB'))
         return
       }
       const bytes = new Uint8Array(length)
@@ -181,7 +173,16 @@ function readCapped(
         bytes.set(chunk, offset)
         offset += chunk.byteLength
       }
-      resolve(new TextDecoder().decode(bytes))
+      try {
+        const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        if (new TextEncoder().encode(source).byteLength > MAX_SOURCE_BYTES) {
+          reject(new Error('单个源码超过 100 KiB'))
+          return
+        }
+        resolve(source)
+      } catch {
+        reject(new Error('源码不是有效的 UTF-8 文件'))
+      }
     })
     stream.resume()
   })
@@ -193,6 +194,7 @@ function changeListPage(delta: number) {
   void refresh()
 }
 function resetDraft() {
+  previewPage.value = 1
   name.value = ''
   selected.value = []
   aliases.value = {}
@@ -205,6 +207,9 @@ function resetDraft() {
   programSlugs.value = {}
 }
 function clearDetail() {
+  resultQ.value = ''
+  detailPage.value = 1
+  entrantTotal.value = 0
   batch.value = null
   rows.value = []
   logs.value = []
@@ -214,6 +219,7 @@ function clearDetail() {
   rename.value = ''
 }
 function clearImport() {
+  previewPage.value = 1
   entries.value = []
   programs.value = []
   skips.value = []
@@ -237,27 +243,35 @@ const completion = computed(() =>
     : 0,
 )
 const missingSubmissions = computed(() => {
-  const participants = [
-    ...new Set(programs.value.map((program) => program.name.trim())),
-  ]
-  return participants.flatMap((participant) =>
-    selected.value
-      .filter(
-        (problem) =>
-          !programs.value.some(
-            (program) =>
-              program.name.trim().toLocaleLowerCase() ===
-                participant.toLocaleLowerCase() &&
-              program.label.toLocaleLowerCase() ===
-                aliasFor(problem).toLocaleLowerCase(),
-          ),
-      )
-      .map((problem) => ({
-        participant,
-        problem: problem.title,
-        alias: aliasFor(problem),
-      })),
-  )
+  const byParticipant = new Map<string, { name: string; labels: Set<string> }>()
+  for (const program of programs.value) {
+    const key = program.name.trim().toLocaleLowerCase()
+    let participant = byParticipant.get(key)
+    if (!participant) {
+      participant = { name: program.name.trim(), labels: new Set() }
+      byParticipant.set(key, participant)
+    }
+    participant.labels.add(program.label.trim().toLocaleLowerCase())
+  }
+  const examples: Array<{
+    participant: string
+    problem: string
+    alias: string
+  }> = []
+  for (const participant of byParticipant.values()) {
+    for (const problem of selected.value) {
+      const alias = aliasFor(problem)
+      if (!participant.labels.has(alias.trim().toLocaleLowerCase())) {
+        examples.push({
+          participant: participant.name,
+          problem: problem.title,
+          alias,
+        })
+        if (examples.length >= 100) return examples
+      }
+    }
+  }
+  return examples
 })
 const duplicatePairs = computed(() => {
   const seen = new Set<string>()
@@ -353,6 +367,8 @@ function reclassify() {
     correctedPaths.add(entry.path)
   }
   programs.value = nextPrograms
+  if (previewPage.value > Math.max(1, Math.ceil(programs.value.length / 100)))
+    previewPage.value = Math.max(1, Math.ceil(programs.value.length / 100))
   programSlugs.value = nextSlugs
   skips.value = [
     ...importSkips.value,
@@ -419,9 +435,7 @@ async function searchProblems(reset = true) {
     }>(
       `/problems?q=${encodeURIComponent(q.value.trim())}&kind=program&limit=20&offset=${offset}`,
     )
-    const visibleProblems = (data.problems || []).filter(
-      (problem) => !problem.hidden,
-    )
+    const visibleProblems = data.problems || []
     candidates.value = reset
       ? visibleProblems
       : [...candidates.value, ...visibleProblems]
@@ -467,32 +481,28 @@ async function readFiles(files: FileList | File[]) {
       (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
       file.name
     if (/\.cpp$/i.test(path)) {
-      if (file.size > 262144) {
-        addImportSkip({ path, reason: '单个源码超过 256 KiB' })
+      if (file.size > MAX_SOURCE_BYTES) {
+        addImportSkip({ path, reason: '单个源码超过 100 KiB' })
         continue
       }
-      if (
-        sourceBytes() + file.size > sourceLimit ||
-        entries.value.length >= 100
-      ) {
-        addImportSkip({
-          path,
-          reason:
-            entries.value.length >= 100
-              ? '每批最多 100 个程序'
-              : '本批源码累计超过 8 MiB',
-        })
+      let source: string
+      try {
+        source = new TextDecoder('utf-8', { fatal: true }).decode(
+          await file.arrayBuffer(),
+        )
+      } catch {
+        addImportSkip({ path, reason: '源码不是有效的 UTF-8 文件' })
         continue
       }
-      entries.value.push({ path, source: await file.text() })
+      if (new TextEncoder().encode(source).byteLength > MAX_SOURCE_BYTES) {
+        addImportSkip({ path, reason: '单个源码超过 100 KiB' })
+        continue
+      }
+      entries.value.push({ path, source })
       continue
     }
     if (!/\.zip$/i.test(path)) {
       addImportSkip({ path, reason: '仅支持 ZIP、文件夹或 .cpp 文件' })
-      continue
-    }
-    if (file.size > 32 * 1024 * 1024) {
-      addImportSkip({ path, reason: '压缩包超过 32 MiB' })
       continue
     }
     try {
@@ -504,7 +514,6 @@ async function readFiles(files: FileList | File[]) {
             ),
         })
       const files = Object.values(zip.files).filter((x) => !x.dir)
-      if (files.length > 5000) throw new Error('压缩包文件数超过 5000')
       for (const entry of files) {
         const original = entry.unsafeOriginalName || entry.name
         if (!safeArchivePath(original)) {
@@ -515,13 +524,6 @@ async function readFiles(files: FileList | File[]) {
           continue
         }
         if (!/\.cpp$/i.test(original)) continue
-        if (entries.value.length >= 100) {
-          addImportSkip({
-            path: `${path}/${original}`,
-            reason: '每批最多 100 个程序',
-          })
-          continue
-        }
         try {
           const source = await readCapped(
             entry as unknown as {
@@ -595,37 +597,102 @@ async function createBatch() {
     error.value = `选手名称“${invalidName.name}”需为 1–64 个字母、数字、空格、点、括号、下划线或短横线。`
     return
   }
-  if (programs.value.length > 100 || sourceBytes() > sourceLimit) {
-    error.value = '批次最多 100 个程序，源码总量不能超过 8 MiB。'
-    return
-  }
   const createGeneration = generation
   busy.value = true
+  let createdId = ''
   try {
-    const body = JSON.stringify({
-      name: name.value.trim(),
-      problems: selected.value.map((p) => ({
-        slug: p.slug,
-        label: aliasFor(p).trim(),
-      })),
-      programs: programs.value,
-      skipped: skips.value,
-    })
-    if (new TextEncoder().encode(body).byteLength > 10 * 1024 * 1024)
-      throw new Error('批次数据超过请求限制，请减少文件数量或源码大小。')
+    const problemPayload = selected.value.map((p) => ({
+      slug: p.slug,
+      label: aliasFor(p).trim(),
+    }))
+    const participants = new Set(
+      programs.value.map((p) => p.name.trim().toLocaleLowerCase()),
+    )
+    if (participants.size > MAX_BATCH_ENTRANTS)
+      throw new Error('选手数量超过上限。')
+    const caseCounts = new Map(
+      selected.value.map((p) => [
+        aliasFor(p).trim().toLocaleLowerCase(),
+        p.caseCount ?? p.limits?.caseCount ?? 0,
+      ]),
+    )
+    const tests = programs.value.reduce(
+      (sum, p) =>
+        sum + Number(caseCounts.get(p.label.toLocaleLowerCase()) ?? 0),
+      0,
+    )
+    if (tests > MAX_BATCH_TESTS) throw new Error('测试点总数超过上限。')
+    const pages: Array<typeof programs.value> = []
+    let current: typeof programs.value = []
+    let currentBytes = 2
+    for (const program of programs.value) {
+      const programBytes = new TextEncoder().encode(
+        JSON.stringify(program),
+      ).byteLength
+      if (
+        current.length >= BATCH_PAGE_PROGRAMS ||
+        (current.length && currentBytes + programBytes >= 8 * 1024 * 1024)
+      ) {
+        pages.push(current)
+        current = []
+        currentBytes = 2
+      }
+      if (programBytes >= 8 * 1024 * 1024)
+        throw new Error('单个程序数据超过请求限制。')
+      current.push(program)
+      currentBytes += programBytes + 1
+    }
+    if (current.length) pages.push(current)
     const result = await apiRequest<{ batch: Batch }>('/batches', {
       method: 'POST',
-      body,
+      body: JSON.stringify({
+        name: name.value.trim(),
+        problems: problemPayload,
+        programs: pages[0],
+        skipped: skips.value.slice(0, 500),
+        more: pages.length > 1,
+      }),
     })
+    createdId = result.batch.id
+    for (let i = 1; i < pages.length; i++) {
+      notice.value = `正在上传程序 ${Math.min(i * BATCH_PAGE_PROGRAMS + 1, programs.value.length)} / ${programs.value.length}…`
+      await apiRequest(`/batches/${encodeURIComponent(createdId)}/append`, {
+        method: 'POST',
+        body: JSON.stringify({
+          programs: pages[i],
+          more: i < pages.length - 1,
+        }),
+      })
+    }
     if (createGeneration !== generation) return
     notice.value = '批量测试已创建，评测任务已加入队列。'
     resetDraft()
-    await router.push(`/batches/${encodeURIComponent(result.batch.id)}`)
+    await router.push(`/batches/${encodeURIComponent(createdId)}`)
   } catch (e) {
+    if (createdId) {
+      try {
+        await apiRequest(
+          `/batches/${encodeURIComponent(createdId)}/cancel-upload`,
+          { method: 'POST', body: '{}' },
+        )
+      } catch {}
+    }
     error.value = e instanceof Error ? e.message : '创建批量测试失败。'
   } finally {
     busy.value = false
   }
+}
+watch(resultQ, () => {
+  if (!isDetail.value) return
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    detailPage.value = 1
+    void refresh()
+  }, 300)
+})
+function changeDetailPage(delta: number) {
+  detailPage.value = Math.max(1, detailPage.value + delta)
+  void refresh()
 }
 function finishRefresh() {
   pollLock = false
@@ -664,6 +731,9 @@ async function refresh() {
         apiRequest<{
           batch: Batch
           rows: Row[]
+          entrantTotal?: number
+          page?: number
+          pageSize?: number
           logs: Log[]
           progress?: Array<{
             label: string
@@ -677,7 +747,9 @@ async function refresh() {
             label: string
             points: number
           }>
-        }>(`/batches/${encodeURIComponent(batchId.value)}`),
+        }>(
+          `/batches/${encodeURIComponent(batchId.value)}?page=${detailPage.value}&q=${encodeURIComponent(resultQ.value.trim())}`,
+        ),
         apiRequest<{ native: { online: boolean } }>('/health'),
       ])
       if (run !== generation || requestedId !== batchId.value) return
@@ -688,6 +760,7 @@ async function refresh() {
       )
         rename.value = data.batch.name
       rows.value = data.rows || []
+      entrantTotal.value = data.entrantTotal ?? rows.value.length
       logs.value = data.logs || []
       progress.value = data.progress || []
       problems.value = data.problems || []
@@ -1010,7 +1083,7 @@ onBeforeUnmount(() => {
           <div>
             <h2>导入选手程序</h2>
             <p>
-              支持 ZIP 压缩包、选手文件夹或多个 .cpp 文件。每份源码最多 256
+              支持 ZIP 压缩包、选手文件夹或多个 .cpp 文件。每份源码最多 100
               KiB。
             </p>
           </div>
@@ -1028,7 +1101,9 @@ onBeforeUnmount(() => {
               multiple
               webkitdirectory
               @change="onFiles" /></label
-          ><span class="muted">每批最多 100 份程序</span>
+          ><span class="muted"
+            >每份源码最多 100 KiB；最多 100 万选手、100 亿测试点</span
+          >
         </div>
         <div v-if="entries.length || skips.length" class="preview">
           <div class="preview-head">
@@ -1055,7 +1130,10 @@ onBeforeUnmount(() => {
               ><span></span>
             </div>
             <div
-              v-for="(p, i) in programs"
+              v-for="(p, i) in programs.slice(
+                (previewPage - 1) * 100,
+                previewPage * 100,
+              )"
               :key="`${p.path}-${i}`"
               class="table-row"
             >
@@ -1078,6 +1156,26 @@ onBeforeUnmount(() => {
               ><code>{{ p.path }}</code
               ><button class="remove-text" @click="removeImportedProgram(p)">
                 移除
+              </button>
+            </div>
+            <div v-if="programs.length > 100" class="pagination">
+              <button
+                class="secondary"
+                :disabled="previewPage <= 1"
+                @click="previewPage--"
+              >
+                上一页
+              </button>
+              <span
+                >{{ previewPage }} /
+                {{ Math.ceil(programs.length / 100) }}</span
+              >
+              <button
+                class="secondary"
+                :disabled="previewPage >= Math.ceil(programs.length / 100)"
+                @click="previewPage++"
+              >
+                下一页
               </button>
             </div>
           </div>
@@ -1221,6 +1319,26 @@ onBeforeUnmount(() => {
           />
         </div>
         <div class="table-scroll">
+          <div v-if="entrantTotal > 100" class="pagination">
+            <button
+              class="secondary"
+              :disabled="detailPage <= 1"
+              @click="changeDetailPage(-1)"
+            >
+              上一页
+            </button>
+            <span
+              >{{ detailPage }} / {{ Math.ceil(entrantTotal / 100) }} · 共
+              {{ entrantTotal }} 人</span
+            >
+            <button
+              class="secondary"
+              :disabled="detailPage >= Math.ceil(entrantTotal / 100)"
+              @click="changeDetailPage(1)"
+            >
+              下一页
+            </button>
+          </div>
           <table>
             <thead>
               <tr>
@@ -1290,6 +1408,23 @@ onBeforeUnmount(() => {
               </tr>
             </tbody>
           </table>
+          <div v-if="entrantTotal > 100" class="pagination">
+            <button
+              class="secondary"
+              :disabled="detailPage <= 1"
+              @click="changeDetailPage(-1)"
+            >
+              上一页
+            </button>
+            <span>{{ detailPage }} / {{ Math.ceil(entrantTotal / 100) }}</span>
+            <button
+              class="secondary"
+              :disabled="detailPage >= Math.ceil(entrantTotal / 100)"
+              @click="changeDetailPage(1)"
+            >
+              下一页
+            </button>
+          </div>
         </div>
       </section>
       <section class="panel">

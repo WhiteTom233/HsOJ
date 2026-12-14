@@ -13,7 +13,7 @@ type Problem = {
   limits: { timeMs: number; memoryMb: number }
   hasTestdata?: boolean
   languages: string[]
-  hidden?: boolean
+  canEdit?: boolean
   revision?: number
 }
 type Health = { native?: { online: boolean; queued: number; running: number } }
@@ -22,8 +22,7 @@ const route = useRoute(),
   health = ref<Health | null>(null),
   error = ref(''),
   loading = ref(true)
-const actionBusy = ref(false),
-  actionError = ref('')
+const actionError = ref('')
 const deleting = ref(false)
 const isOwner = computed(() => viewer.value?.isOwner === true)
 const slug = computed(() => String(route.params.slug || ''))
@@ -45,29 +44,6 @@ async function load() {
     error.value = (e as Error).message
   } finally {
     loading.value = false
-  }
-}
-async function setHidden(hidden: boolean) {
-  if (!problem.value || actionBusy.value || !isOwner.value) return
-  actionBusy.value = true
-  actionError.value = ''
-  try {
-    const r = await fetch(
-      `/api/problems/${encodeURIComponent(slug.value)}/visibility`,
-      {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hidden }),
-      },
-    )
-    const b = await r.json().catch(() => ({}))
-    if (!r.ok) throw Error(b?.error?.message || `请求失败 (${r.status})`)
-    await load()
-  } catch (e) {
-    actionError.value = (e as Error).message
-  } finally {
-    actionBusy.value = false
   }
 }
 async function removeProblem() {
@@ -126,18 +102,11 @@ watch(slug, () => void load())
         >
         <div class="page-actions">
           <RouterLink
-            v-if="isOwner"
+            v-if="problem.canEdit"
             class="secondary"
             :to="`/problems/${encodeURIComponent(problem.slug)}/edit`"
             >编辑题目</RouterLink
-          ><button
-            v-if="isOwner"
-            class="secondary"
-            :disabled="actionBusy"
-            @click="setHidden(!problem.hidden)"
           >
-            {{ problem.hidden ? '恢复公开' : '隐藏题目' }}
-          </button>
           <button
             v-if="isOwner"
             class="secondary danger"
@@ -148,9 +117,6 @@ watch(slug, () => void load())
           </button>
         </div>
       </header>
-      <div v-if="problem.hidden" class="notice">
-        此题目已隐藏，仅站点所有者可见。
-      </div>
       <div v-if="actionError" class="error-message" role="alert">
         {{ actionError }}
       </div>

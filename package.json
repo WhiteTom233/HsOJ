@@ -19,6 +19,7 @@
     "jszip": "^3.10.2",
     "katex": "^0.19.1",
     "markdown-it": "^15.0.3",
+    "md-editor-v3": "^6.5.6",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0",
     "wrangler": "^4.158.0",

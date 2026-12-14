@@ -1,12 +1,10 @@
 import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
 import { optimizations, standards } from '../../../shared/contracts/compiler'
-import {
-  flattenTestdata,
-  readTestdata,
-  scoreTestdata,
-} from '../../../shared/contracts/testdata'
+import { MAX_SOURCE_BYTES } from '../../../shared/contracts/limits'
+import { readTestdata, scoreTestdata } from '../../../shared/contracts/testdata'
 import { getActor } from '../auth/routes'
+import { matchesChunkedText } from '../problems/read-data'
 
 const MAX_PENDING = 1000
 const MAX_USER_PENDING = 10
@@ -64,7 +62,7 @@ async function loadSubmissionDetail(
   id: string,
 ): Promise<Record<string, unknown> | null> {
   return env.DB.prepare(
-    `SELECT s.*,p.slug AS problem_slug,p.title AS problem_title,p.hidden_at AS hidden_at
+    `SELECT s.*,p.slug AS problem_slug,p.title AS problem_title
      FROM submissions s JOIN problems p ON p.id=s.problem_id
      WHERE s.id=? AND s.scope='practice' AND s.batch_id IS NULL AND s.user_id!='__native_verify__'`,
   )
@@ -72,11 +70,8 @@ async function loadSubmissionDetail(
     .first<Record<string, unknown>>()
 }
 
-function canReadSubmission(
-  row: Record<string, unknown> | null,
-  actor: SubmissionActor,
-): boolean {
-  return !!row && (row.hidden_at == null || !!actor?.isOwner)
+function canReadSubmission(row: Record<string, unknown> | null): boolean {
+  return !!row
 }
 
 async function readAuthorizedSubmission(
@@ -89,7 +84,7 @@ async function readAuthorizedSubmission(
   source: string | ArrayBuffer
 } | null> {
   const row = await loadSubmissionDetail(env, id)
-  if (!canReadSubmission(row, actor) || typeof row!.source_key !== 'string')
+  if (!canReadSubmission(row) || typeof row!.source_key !== 'string')
     return null
   const object = await env.BUCKET.get(String(row!.source_key))
   const source = object
@@ -101,7 +96,7 @@ async function readAuthorizedSubmission(
       : ''
   const refreshed = await loadSubmissionDetail(env, id)
   if (
-    !canReadSubmission(refreshed, actor) ||
+    !canReadSubmission(refreshed) ||
     refreshed?.source_key !== row!.source_key ||
     source === null
   )
@@ -111,7 +106,7 @@ async function readAuthorizedSubmission(
 
 async function joined(env: Env, id: string) {
   return env.DB.prepare(
-    `SELECT s.*,p.slug AS problem_slug,p.title AS problem_title,p.hidden_at AS hidden_at
+    `SELECT s.*,p.slug AS problem_slug,p.title AS problem_title
        FROM submissions s JOIN problems p ON p.id=s.problem_id
        WHERE s.id=? AND s.scope='practice' AND s.batch_id IS NULL`,
   )
@@ -132,8 +127,6 @@ async function replayPractice(
 ): Promise<Response | null> {
   const row = await joined(env, id)
   if (!row) return null
-  if (row.hidden_at != null && !actor?.isOwner)
-    return fail(404, 'not_found', 'Submission not found')
   if (row.user_id !== uid || row.scope !== 'practice' || row.batch_id != null)
     return fail(404, 'not_found', 'Submission not found')
   return json({ submission: summary(row, await sourceFor(env, row)) })
@@ -160,7 +153,7 @@ async function judgeOutput(
     const object = await env.BUCKET.get(casesKey)
     if (!object) return { verdict: 'JE', score: 0, cases: [] }
     const doc = readTestdata(await object.json())
-    const tests = flattenTestdata(doc)
+    const tests = doc.groups.flatMap((group) => group.cases)
     if (tests.length === 0) return { verdict: 'JE', score: 0, cases: [] }
     const outputs =
       tests.length === 1 && typeof answer === 'string' ? [answer] : answer
@@ -174,9 +167,16 @@ async function judgeOutput(
         score: 0,
         cases: tests.map(() => ({ verdict: 'WA' })),
       }
-    const judged = tests.map((test, i) => ({
-      verdict: normalize(outputs[i]) === normalize(test.output) ? 'AC' : 'WA',
-    }))
+    const judged: { verdict: string }[] = []
+    for (const [i, test] of tests.entries()) {
+      const file = doc.files.find((item) => item.path === test.output)
+      judged.push({
+        verdict:
+          file && (await matchesChunkedText(env, file, outputs[i]))
+            ? 'AC'
+            : 'WA',
+      })
+    }
     const score = scoreTestdata(
       doc,
       judged.map((item) => item.verdict === 'AC'),
@@ -238,7 +238,7 @@ export async function handleSubmissions(
       !b.source.length ||
       (outputOnly
         ? b.source.length > 200000
-        : new TextEncoder().encode(b.source).byteLength > 32768) ||
+        : new TextEncoder().encode(b.source).byteLength > MAX_SOURCE_BYTES) ||
       (!outputOnly &&
         (!standards.includes(standard as never) ||
           !optimizations.includes(optimization as never)))
@@ -284,13 +284,11 @@ export async function handleSubmissions(
     }
 
     const problem = await env.DB.prepare(
-      'SELECT id,slug,title,kind,cases_key,limits_json,hidden_at FROM problems WHERE slug=?',
+      'SELECT id,slug,title,kind,cases_key,limits_json FROM problems WHERE slug=?',
     )
       .bind(b.problem)
       .first<Record<string, unknown>>()
     if (!problem) return fail(404, 'not_found', 'Problem not found')
-    if (problem.hidden_at != null && !actor.isOwner)
-      return fail(404, 'not_found', 'Problem not found')
     try {
       const limits = JSON.parse(String(problem.limits_json || '{}')) as Record<
         string,
@@ -338,7 +336,7 @@ export async function handleSubmissions(
         `INSERT INTO submissions(id,user_id,problem_id,language,source_key,status,idempotency_key,idempotency_payload_hash,verdict,score,result_json,created_at,updated_at,max_attempts,standard,optimization,scope,batch_id,cases_key,limits_json)
          SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,3,?,?,'practice',NULL,?,?
          WHERE EXISTS(SELECT 1 FROM problems p WHERE p.id=? AND p.cases_key=? AND json_extract(p.limits_json,'$.hasTestdata') IS NOT 0)
-           AND (?='output-only' OR ((SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status='queued')<?
+           AND (?='output-only' OR ((SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status='queued' AND scope='practice' AND batch_id IS NULL)<?
            AND (SELECT COUNT(*) FROM submissions WHERE user_id=? AND language='cpp-native' AND status='queued')<?))`,
       )
         .bind(
@@ -489,7 +487,7 @@ export async function handleSubmissions(
     const rows = await env.DB.prepare(
       `SELECT s.*,p.slug AS problem_slug,p.title AS problem_title
        FROM submissions s JOIN problems p ON p.id=s.problem_id
-       WHERE s.batch_id IS NULL AND s.user_id!='__native_verify__' AND p.hidden_at IS NULL
+       WHERE s.batch_id IS NULL AND s.user_id!='__native_verify__'
          AND s.scope='practice' ${filters.length ? `AND ${filters.join(' AND ')}` : ''}
        ORDER BY s.created_at DESC,s.id LIMIT ? OFFSET ?`,
     )
@@ -529,8 +527,4 @@ export async function handleSubmissions(
     })
   }
   return fail(404, 'not_found', 'API route not found')
-}
-
-function normalize(value: string) {
-  return value.replace(/[\t ]+$/gm, '').trimEnd()
 }

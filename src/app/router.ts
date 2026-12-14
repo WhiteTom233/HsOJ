@@ -46,7 +46,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'problems/:slug/edit',
         component: ProblemEditPage,
-        meta: { title: '编辑题目', ownerOnly: true },
+        meta: { title: '编辑题目', private: true },
       },
       {
         path: 'problems/:slug',

@@ -49,7 +49,38 @@ describe('TestdataWorkspace render smoke test', () => {
     expect(html).toContain('新建分组')
     expect(html).toContain('100 / 100 分')
     expect(html).toContain('将左侧文件树中的 .in / .out / .ans 拖到此处以加入')
-    expect(html).toContain('4 / 2 字符')
+    expect(html).toContain('4 / 2 字节')
+  })
+
+  it('shows stored byte sizes for chunk-backed files with empty inline content', async () => {
+    const model: Testdata = {
+      files: [
+        {
+          path: 'large.in',
+          content: '',
+          chunks: [{ id: 'in-1', bytes: 4096 }],
+        },
+        {
+          path: 'large.out',
+          content: '',
+          chunks: [{ id: 'out-1', bytes: 2048 }],
+        },
+      ],
+      groups: [
+        {
+          id: 'large',
+          name: 'Large',
+          score: 100,
+          mode: 'sum',
+          dependsOn: [],
+          cases: [{ input: 'large.in', output: 'large.out' }],
+        },
+      ],
+      subtasks: false,
+    }
+    const html = await renderWorkspace(model, { timeMs: 2000, memoryMb: 256 })
+    expect(html).toContain('4096 / 2048 字节')
+    expect(html).not.toContain('0 / 0 字节')
   })
 
   it('renders an empty file tree and empty group workspace', async () => {

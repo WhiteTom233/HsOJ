@@ -1,7 +1,14 @@
 import { fail, json, sameOriginPostGuard } from '../../core/http'
 import type { Env } from '../../core/types'
 import { getActor, type Actor } from '../auth/routes'
+import { handleAppend } from './append'
 import { standards, optimizations } from '../../../shared/contracts/compiler'
+import {
+  BATCH_PAGE_PROGRAMS,
+  MAX_SOURCE_BYTES,
+  withinBatchLimits,
+} from '../../../shared/contracts/limits'
+import { readTestdata } from '../../../shared/contracts/testdata'
 
 type Problem = {
   id: string
@@ -10,7 +17,6 @@ type Problem = {
   kind: string
   cases_key: string
   limits_json: string
-  hidden_at: number | null
 }
 type Batch = {
   id: string
@@ -19,18 +25,18 @@ type Batch = {
   status: string
   created_at: number
   updated_at: number
+  uploading?: number
 }
 const uuid = () => crypto.randomUUID()
 const stamp = () => new Date().toISOString()
-const MAX_SOURCE_BYTES = 256 * 1024
-const MAX_TOTAL_BYTES = 8 * 1024 * 1024
+const MAX_PAGE_BYTES = 10 * 1024 * 1024
 const noStore = { 'cache-control': 'no-store' }
 const allowed = (actor: Actor | null, batch: Batch) =>
   !!actor && (actor.isOwner || actor.userId === batch.created_by)
 
 async function readBody(req: Request): Promise<Record<string, unknown>> {
   const declared = Number(req.headers.get('content-length') || 0)
-  if (declared > MAX_TOTAL_BYTES + 2 * 1024 * 1024) throw new Error('too_large')
+  if (declared > MAX_PAGE_BYTES) throw new Error('too_large')
   const reader = req.body?.getReader(),
     chunks: Uint8Array[] = []
   let size = 0
@@ -39,7 +45,7 @@ async function readBody(req: Request): Promise<Record<string, unknown>> {
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > MAX_TOTAL_BYTES + 2 * 1024 * 1024) {
+      if (size > MAX_PAGE_BYTES) {
         await reader.cancel()
         throw new Error('too_large')
       }
@@ -59,7 +65,7 @@ async function readBody(req: Request): Promise<Record<string, unknown>> {
 
 async function getBatch(env: Env, id: string): Promise<Batch | null> {
   return env.DB.prepare(
-    'SELECT id,created_by,name,status,created_at,updated_at FROM batches WHERE id=?',
+    'SELECT id,created_by,name,status,created_at,updated_at,uploading FROM batches WHERE id=?',
   )
     .bind(id)
     .first<Batch>()
@@ -165,14 +171,14 @@ async function list(req: Request, env: Env, actor: Actor | null) {
   const owner = actor.isOwner ? 1 : 0,
     user = actor.userId
   const c = await env.DB.prepare(
-    `SELECT COUNT(*) total FROM batches b WHERE (?=1 OR b.created_by=?)`,
+    `SELECT COUNT(*) total FROM batches b WHERE (?=1 OR b.created_by=?) AND COALESCE(b.uploading,0)=0`,
   )
     .bind(owner, user)
     .first<{ total: number }>()
   const rows =
     (
       await env.DB.prepare(
-        `SELECT b.*,COUNT(bp.id) total,SUM(CASE WHEN s.status IN ('finished','done','failed') THEN 1 ELSE 0 END) finished,SUM(CASE WHEN s.status='running' THEN 1 ELSE 0 END) running FROM batches b LEFT JOIN batch_programs bp ON bp.batch_id=b.id LEFT JOIN submissions s ON s.id=bp.submission_id WHERE (?=1 OR b.created_by=?) GROUP BY b.id ORDER BY b.created_at DESC,b.id DESC LIMIT ? OFFSET ?`,
+        `SELECT b.*,COUNT(bp.id) total,SUM(CASE WHEN s.status IN ('finished','done','failed') THEN 1 ELSE 0 END) finished,SUM(CASE WHEN s.status='running' THEN 1 ELSE 0 END) running FROM batches b LEFT JOIN batch_programs bp ON bp.batch_id=b.id LEFT JOIN submissions s ON s.id=bp.submission_id WHERE (?=1 OR b.created_by=?) AND COALESCE(b.uploading,0)=0 GROUP BY b.id ORDER BY b.created_at DESC,b.id DESC LIMIT ? OFFSET ?`,
       )
         .bind(owner, user, limit, offset)
         .all<Record<string, unknown>>()
@@ -219,7 +225,7 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       400,
       'invalid_body',
       e instanceof Error && e.message === 'too_large'
-        ? 'Batch request exceeds 8.5 MiB'
+        ? 'Batch page exceeds 10 MiB'
         : 'Invalid JSON body',
     )
   }
@@ -239,11 +245,11 @@ async function create(req: Request, env: Env, actor: Actor | null) {
     rawProblems.length > 100
   )
     return fail(400, 'invalid_problems', 'Choose 1–100 problems')
-  if (!Array.isArray(rawPrograms) || rawPrograms.length > 100)
+  if (!Array.isArray(rawPrograms) || rawPrograms.length > BATCH_PAGE_PROGRAMS)
     return fail(
       400,
       'invalid_programs',
-      'A batch may contain at most 100 programs',
+      `A batch page may contain at most ${BATCH_PAGE_PROGRAMS} programs`,
     )
   if (!Array.isArray(rawSkipped) || rawSkipped.length > 500)
     return fail(
@@ -278,7 +284,7 @@ async function create(req: Request, env: Env, actor: Actor | null) {
         'Problem aliases and slugs must be distinct; aliases may use 1–64 letters, digits, underscore, or hyphen',
       )
     const problem = await env.DB.prepare(
-      'SELECT id,slug,title,kind,cases_key,limits_json,hidden_at FROM problems WHERE slug=? AND hidden_at IS NULL',
+      'SELECT id,slug,title,kind,cases_key,limits_json FROM problems WHERE slug=?',
     )
       .bind(slug)
       .first<Problem>()
@@ -305,7 +311,6 @@ async function create(req: Request, env: Env, actor: Actor | null) {
   const entrants = new Set<string>(),
     cells = new Set<string>(),
     paths = new Set<string>()
-  let totalBytes = 0
   for (const x of rawPrograms) {
     if (!x || typeof x !== 'object' || Array.isArray(x))
       return fail(400, 'invalid_programs', 'Program entry is invalid')
@@ -338,18 +343,11 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       return fail(
         400,
         'source_too_large',
-        'Each C++ source must be 256 KiB or smaller',
+        'Each C++ source must be 100 KiB or smaller',
       )
-    totalBytes += bytes
-    if (totalBytes > MAX_TOTAL_BYTES)
-      return fail(
-        400,
-        'source_too_large',
-        'Combined C++ sources must be 8 MiB or smaller',
-      )
-    const nk = player.toLocaleLowerCase(),
+    const nk = player.normalize('NFKC').toLocaleLowerCase(),
       ck = `${nk}\0${item.problem.id}`,
-      fk = path.toLocaleLowerCase()
+      fk = path.normalize('NFKC').toLocaleLowerCase()
     if (cells.has(ck) || paths.has(fk))
       return fail(
         400,
@@ -382,15 +380,42 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       )
     skips.push({ path, reason })
   }
-  const queued = await env.DB.prepare(
-    `SELECT COUNT(*) n FROM submissions WHERE language='cpp-native' AND status IN ('queued','running') AND user_id!='__native_verify__'`,
-  ).first<{ n: number }>()
-  if (Number(queued?.n || 0) + selected.length > 1000)
-    return fail(
-      429,
-      'queue_full',
-      'The native queue is full; try again after work completes',
-    )
+  const caseCounts = new Map<string, number>()
+  for (const x of chosen) {
+    let count: unknown
+    try {
+      count = (
+        JSON.parse(x.problem.limits_json || '{}') as Record<string, unknown>
+      ).caseCount
+    } catch {
+      count = undefined
+    }
+    if (Number.isSafeInteger(count) && Number(count) >= 0)
+      caseCounts.set(x.problem.id, Number(count))
+    else {
+      const obj = await env.BUCKET.get(x.problem.cases_key)
+      if (!obj)
+        return fail(
+          400,
+          'invalid_problems',
+          `Test data for ${x.slug} is unavailable`,
+        )
+      const testdata = readTestdata(await obj.json())
+      caseCounts.set(
+        x.problem.id,
+        testdata.groups.reduce((sum, group) => sum + group.cases.length, 0),
+      )
+    }
+  }
+  const normalizedEntrants = new Set(
+    selected.map((p) => p.name.normalize('NFKC').toLocaleLowerCase()),
+  )
+  const tests = selected.reduce(
+    (sum, p) => sum + (caseCounts.get(p.item.problem.id) || 0),
+    0,
+  )
+  if (!withinBatchLimits(normalizedEntrants.size, tests))
+    return fail(400, 'batch_limit', 'Batch entrant or test limit exceeded')
   const id = uuid(),
     now = Date.now(),
     createdAt = stamp(),
@@ -402,15 +427,18 @@ async function create(req: Request, env: Env, actor: Actor | null) {
         throw new Error('missing_cases')
       snapshots.set(item.problem.id, {
         cases: item.problem.cases_key,
-        limits: snapshotLimits(item.problem.limits_json),
+        limits: JSON.stringify({
+          ...JSON.parse(snapshotLimits(item.problem.limits_json)),
+          caseCount: caseCounts.get(item.problem.id),
+        }),
       })
     }
     const entrantIds = new Map<string, string>()
     for (const p of selected)
-      if (!entrantIds.has(p.name.toLocaleLowerCase()))
-        entrantIds.set(p.name.toLocaleLowerCase(), uuid())
+      if (!entrantIds.has(p.name.normalize('NFKC').toLocaleLowerCase()))
+        entrantIds.set(p.name.normalize('NFKC').toLocaleLowerCase(), uuid())
     const programData = selected.map((p) => {
-      const eid = entrantIds.get(p.name.toLocaleLowerCase())!,
+      const eid = entrantIds.get(p.name.normalize('NFKC').toLocaleLowerCase())!,
         pid = uuid(),
         key = `batches/${id}/sources/${pid}.cpp`
       objectKeys.push(key)
@@ -440,7 +468,7 @@ async function create(req: Request, env: Env, actor: Actor | null) {
     )
     const stmts = [
       env.DB.prepare(
-        `INSERT INTO batches(id,created_by,name,status,created_at,updated_at) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM submissions WHERE language='cpp-native' AND status IN ('queued','running') AND user_id!='__native_verify__') + ? <= 1000 AND NOT EXISTS(SELECT 1 FROM problems p JOIN json_each(?) selected ON selected.key=p.id WHERE p.hidden_at IS NOT NULL OR p.cases_key!=selected.value OR json_extract(p.limits_json,'$.hasTestdata')=0)`,
+        `INSERT INTO batches(id,created_by,name,status,created_at,updated_at,uploading,entrant_count,test_count) SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM problems p JOIN json_each(?) selected ON selected.key=p.id WHERE p.cases_key!=selected.value OR json_extract(p.limits_json,'$.hasTestdata')=0)`,
       ).bind(
         id,
         actor.userId,
@@ -448,7 +476,9 @@ async function create(req: Request, env: Env, actor: Actor | null) {
         'queued',
         now,
         now,
-        selected.length,
+        input.more === true ? 1 : 0,
+        normalizedEntrants.size,
+        tests,
         chosenCases,
       ),
     ]
@@ -474,11 +504,14 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       const entrant = `batch:${id}:${eid}`
       stmts.push(
         env.DB.prepare(
-          'INSERT INTO batch_entrants(batch_id,user_id,name) VALUES(?,?,?)',
+          'INSERT INTO batch_entrants(batch_id,user_id,name,name_key) VALUES(?,?,?,?)',
         ).bind(
           id,
           entrant,
-          selected.find((p) => p.name.toLocaleLowerCase() === key)!.name,
+          selected.find(
+            (p) => p.name.normalize('NFKC').toLocaleLowerCase() === key,
+          )!.name,
+          key,
         ),
       )
     }
@@ -507,8 +540,18 @@ async function create(req: Request, env: Env, actor: Actor | null) {
       )
       stmts.push(
         env.DB.prepare(
-          `INSERT INTO batch_programs(id,batch_id,entrant_id,problem_id,source_key,path,submission_id,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-        ).bind(pid, id, entrant, p.item.problem.id, key, p.path, sid, now),
+          `INSERT INTO batch_programs(id,batch_id,entrant_id,problem_id,source_key,path,path_key,submission_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+        ).bind(
+          pid,
+          id,
+          entrant,
+          p.item.problem.id,
+          key,
+          p.path,
+          p.path.normalize('NFKC').toLocaleLowerCase(),
+          sid,
+          now,
+        ),
       )
     }
     stmts.push(
@@ -518,7 +561,7 @@ async function create(req: Request, env: Env, actor: Actor | null) {
         id,
         now,
         'info',
-        `批量任务已加入队列：${selected.length} 个程序，${entrants.size} 位选手，${skips.length} 个跳过路径。`,
+        `批量任务已加入队列：${selected.length} 个程序，${normalizedEntrants.size} 位选手，${skips.length} 个跳过路径。`,
       ),
     )
     for (const skip of skips)
@@ -559,9 +602,27 @@ function runtime(v: unknown): number | null {
   return xs.length ? xs.reduce((a, b) => a + b, 0) : null
 }
 
-async function detail(env: Env, id: string, actor: Actor | null) {
+async function detail(req: Request, env: Env, id: string, actor: Actor | null) {
   const auth = await authorize(env, actor, id)
   if (!auth) return fail(404, 'not_found', 'Batch not found')
+  const url = new URL(req.url)
+  const rawPage = url.searchParams.get('page')
+  const page =
+    rawPage === null ? 1 : /^\d+$/.test(rawPage) ? Number(rawPage) : NaN
+  const query = (url.searchParams.get('q') || '').trim().slice(0, 100)
+  if (!Number.isSafeInteger(page) || page < 1)
+    return fail(400, 'invalid_pagination', 'Page must be a positive integer')
+  const offset = (page - 1) * 100
+  if (!Number.isSafeInteger(offset))
+    return fail(400, 'invalid_pagination', 'Page is too large')
+  const pageRows = await env.DB.prepare(
+    `WITH scores AS (SELECT e.user_id,e.name,SUM(COALESCE(s.score,0)) points,SUM(CASE WHEN lower(s.verdict) IN ('ac','accepted') THEN 1 ELSE 0 END) solved FROM batch_entrants e JOIN batch_programs bp ON bp.batch_id=e.batch_id AND bp.entrant_id=e.user_id JOIN submissions s ON s.id=bp.submission_id WHERE e.batch_id=? GROUP BY e.user_id), ranked AS (SELECT *,rank() OVER(ORDER BY points DESC,solved DESC) AS place FROM scores) SELECT *,COUNT(*) OVER() AS n FROM ranked WHERE instr(lower(name),lower(?))>0 ORDER BY place,name LIMIT 100 OFFSET ?`,
+  )
+    .bind(id, query, offset)
+    .all<{ user_id: string; name: string; place: number; n: number }>()
+  const selected = pageRows.results || []
+  const entrantIds = JSON.stringify(selected.map((r) => r.user_id))
+  const entrantTotal = Number(selected[0]?.n || 0)
   const [pr, sr, lr, batch] = await Promise.all([
     env.DB.prepare(
       'SELECT problem_id,label,points,slug,title,position FROM batch_problems WHERE batch_id=? ORDER BY position',
@@ -569,12 +630,12 @@ async function detail(env: Env, id: string, actor: Actor | null) {
       .bind(id)
       .all<Record<string, unknown>>(),
     env.DB.prepare(
-      `SELECT e.user_id,e.name,bp.id program_id,bp.path,p.problem_id,p.label,p.points,s.status,s.verdict,s.score,s.result_json,s.updated_at FROM batch_entrants e JOIN batch_programs bp ON bp.batch_id=e.batch_id AND bp.entrant_id=e.user_id JOIN batch_problems p ON p.batch_id=bp.batch_id AND p.problem_id=bp.problem_id JOIN submissions s ON s.id=bp.submission_id AND s.scope='batch' AND s.batch_id=bp.batch_id AND s.problem_id=bp.problem_id AND s.source_key=bp.source_key WHERE e.batch_id=?`,
+      `SELECT e.user_id,e.name,bp.id program_id,bp.path,p.problem_id,p.label,p.points,s.status,s.verdict,s.score,s.result_json,s.updated_at FROM batch_entrants e JOIN json_each(?) selected ON selected.value=e.user_id JOIN batch_programs bp ON bp.batch_id=e.batch_id AND bp.entrant_id=e.user_id JOIN batch_problems p ON p.batch_id=bp.batch_id AND p.problem_id=bp.problem_id JOIN submissions s ON s.id=bp.submission_id AND s.scope='batch' AND s.batch_id=bp.batch_id AND s.problem_id=bp.problem_id AND s.source_key=bp.source_key WHERE e.batch_id=?`,
     )
-      .bind(id)
+      .bind(entrantIds, id)
       .all<Record<string, unknown>>(),
     env.DB.prepare(
-      'SELECT at,level,message,path FROM batch_logs WHERE batch_id=? ORDER BY id DESC',
+      'SELECT at,level,message,path FROM batch_logs WHERE batch_id=? ORDER BY id DESC LIMIT 500',
     )
       .bind(id)
       .all<Record<string, unknown>>(),
@@ -591,7 +652,15 @@ async function detail(env: Env, id: string, actor: Actor | null) {
     cells.set(String(s.problem_id), s)
     byUser.set(uid, cells)
   }
-  const rows = [...byUser.entries()]
+  const rows = selected
+    .map(
+      (entrant) =>
+        [
+          entrant.user_id,
+          byUser.get(entrant.user_id) ||
+            new Map<string, Record<string, unknown>>(),
+        ] as const,
+    )
     .map(([uid, cells]) => {
       const problemRows = problems.map((p) => {
         const s = cells.get(String(p.problem_id)),
@@ -629,20 +698,9 @@ async function detail(env: Env, id: string, actor: Actor | null) {
         problems: problemRows,
       }
     })
-    .sort(
-      (a, b) =>
-        b.score - a.score ||
-        b.solved - a.solved ||
-        a.name.localeCompare(b.name),
-    )
-  let prior = '',
-    rank = 0
   const ranked = rows.map((r, i) => {
-    const mark = `${r.score}/${r.solved}`
-    if (mark !== prior) rank = i + 1
-    prior = mark
     const { uid: _, ...publicRow } = r
-    return { rank, ...publicRow }
+    return { rank: selected[i].place, ...publicRow }
   })
   const programLogs = subs
     .filter((s) => s.status !== 'queued')
@@ -679,18 +737,39 @@ async function detail(env: Env, id: string, actor: Actor | null) {
     title: p.title,
     points: Number(p.points),
   }))
+  const progressRows =
+    (
+      await env.DB.prepare(
+        "SELECT bp.problem_id,COUNT(*) total,SUM(CASE WHEN s.status IN ('finished','done','failed') THEN 1 ELSE 0 END) finished,SUM(CASE WHEN s.status='running' THEN 1 ELSE 0 END) active FROM batch_programs bp JOIN submissions s ON s.id=bp.submission_id WHERE bp.batch_id=? GROUP BY bp.problem_id",
+      )
+        .bind(id)
+        .all<{
+          problem_id: string
+          total: number
+          finished: number
+          active: number
+        }>()
+    ).results || []
+  const progressByProblem = new Map(progressRows.map((r) => [r.problem_id, r]))
   const progress = problems.map((p) => {
-    const xs = subs.filter((s) => s.problem_id === p.problem_id)
+    const row = progressByProblem.get(String(p.problem_id))
     return {
       label: p.label,
-      total: xs.length,
-      finished: xs.filter((s) =>
-        ['finished', 'done', 'failed'].includes(String(s.status)),
-      ).length,
-      active: xs.filter((s) => s.status === 'running').length,
+      total: Number(row?.total || 0),
+      finished: Number(row?.finished || 0),
+      active: Number(row?.active || 0),
     }
   })
-  return json({ batch, problems: safeProblems, rows: ranked, logs, progress })
+  return json({
+    batch,
+    problems: safeProblems,
+    rows: ranked,
+    logs,
+    progress,
+    page,
+    pageSize: 100,
+    entrantTotal,
+  })
 }
 
 async function program(
@@ -832,6 +911,48 @@ async function remove(env: Env, id: string, actor: Actor | null) {
   return json({ deleted: true, id })
 }
 
+async function cancelUpload(env: Env, id: string, actor: Actor | null) {
+  if (!actor) return fail(401, 'unauthenticated', 'Sign in is required')
+  const row = await env.DB.prepare(
+    'SELECT created_by,uploading,status FROM batches WHERE id=?',
+  )
+    .bind(id)
+    .first<{ created_by: string; uploading: number; status: string }>()
+  if (
+    !row ||
+    row.created_by !== actor.userId ||
+    Number(row.uploading) !== 1 ||
+    row.status !== 'queued'
+  )
+    return fail(404, 'not_found', 'Upload not found')
+  const keys =
+    (
+      await env.DB.prepare(
+        'SELECT source_key FROM batch_programs WHERE batch_id=?',
+      )
+        .bind(id)
+        .all<{ source_key: string }>()
+    ).results || []
+  const removed = await env.DB.prepare(
+    "DELETE FROM batches WHERE id=? AND created_by=? AND uploading=1 AND status='queued' RETURNING id",
+  )
+    .bind(id, actor.userId)
+    .all<{ id: string }>()
+  if (!removed.results?.length)
+    return fail(409, 'upload_changed', 'Upload is no longer active')
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM batch_programs WHERE batch_id=?').bind(id),
+    env.DB.prepare('DELETE FROM batch_problems WHERE batch_id=?').bind(id),
+    env.DB.prepare('DELETE FROM batch_entrants WHERE batch_id=?').bind(id),
+    env.DB.prepare(
+      "DELETE FROM submissions WHERE batch_id=? AND scope='batch'",
+    ).bind(id),
+    env.DB.prepare('DELETE FROM batch_logs WHERE batch_id=?').bind(id),
+  ])
+  await Promise.allSettled(keys.map((k) => env.BUCKET.delete(k.source_key)))
+  return json({ cancelled: true, id })
+}
+
 export async function handleBatches(
   req: Request,
   env: Env,
@@ -842,7 +963,7 @@ export async function handleBatches(
       /^\/api\/batches\/([0-9a-f-]{36})\/programs\/([0-9a-f-]{36})$/i,
     ),
     detailMatch = path.match(
-      /^\/api\/batches\/([0-9a-f-]{36})(?:\/(rename|stop|delete))?$/i,
+      /^\/api\/batches\/([0-9a-f-]{36})(?:\/(rename|stop|delete|append|cancel-upload))?$/i,
     )
   if (!listMatch && !programMatch && !detailMatch) return null
   try {
@@ -868,7 +989,12 @@ export async function handleBatches(
       })
     }
     const [, id, action] = detailMatch!
-    if (!action && req.method === 'GET') return await detail(env, id, actor)
+    if (action === 'append' && req.method === 'POST')
+      return await handleAppend(req, env, actor, id)
+    if (action === 'cancel-upload' && req.method === 'POST')
+      return await cancelUpload(env, id, actor)
+    if (!action && req.method === 'GET')
+      return await detail(req, env, id, actor)
     if (action === 'rename' && req.method === 'POST')
       return await rename(req, env, id, actor)
     if (action === 'stop' && req.method === 'POST')

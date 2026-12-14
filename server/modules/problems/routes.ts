@@ -2,7 +2,14 @@ import { body, fail, json } from '../../core/http'
 import type { Env } from '../../core/types'
 import { getActor } from '../auth/routes'
 import {
+  attachParts,
+  claimCondition,
+  handleProblemData,
+  partList,
+} from './chunks'
+import {
   fromLegacyCases,
+  testdataFileBytes,
   readTestdata,
   validateTestdata,
 } from '../../../shared/contracts/testdata'
@@ -17,8 +24,6 @@ type Problem = Record<string, unknown> & {
   limits_json: string
   cases_key: string
   created_by: string
-  hidden_at?: number | null
-  hidden_by?: string | null
   deleted_at?: number | null
   revision?: number
 }
@@ -43,9 +48,15 @@ const normalizeSamples = (
     : []
 const hasUnsupportedFields = (b: Record<string, unknown>, allowed: string[]) =>
   Object.keys(b).some((key) => !allowed.includes(key))
+const canEdit = (p: Problem, actor: Awaited<ReturnType<typeof getActor>>) =>
+  !!actor && (actor.isOwner || p.created_by === actor.authId)
 const view = (p: Problem, actor: Awaited<ReturnType<typeof getActor>>) => {
   const raw = JSON.parse(p.limits_json || '{}') as Record<string, unknown>
-  const limits = { timeMs: raw.timeMs, memoryMb: raw.memoryMb }
+  const limits = {
+    timeMs: raw.timeMs,
+    memoryMb: raw.memoryMb,
+    caseCount: raw.caseCount,
+  }
   return {
     id: p.id,
     slug: p.slug,
@@ -55,9 +66,7 @@ const view = (p: Problem, actor: Awaited<ReturnType<typeof getActor>>) => {
     tags: JSON.parse(p.tags_json || '[]'),
     limits,
     languages: p.kind === 'output-only' ? ['output-only'] : ['cpp-native'],
-    canEdit: !!actor && !!actor?.isOwner,
-    canModerate: !!actor?.isOwner,
-    hidden: p.hidden_at != null,
+    canEdit: canEdit(p, actor),
     hasTestdata: raw.hasTestdata !== false,
     revision: Number(p.revision) || 1,
   }
@@ -204,6 +213,7 @@ export async function seedProblems(env: Env): Promise<void> {
           JSON.stringify({
             timeMs: 2000,
             memoryMb: 256,
+            caseCount: p.cases.length,
             languages:
               p.kind === 'output-only' ? ['output-only'] : ['cpp-native'],
           }),
@@ -227,6 +237,8 @@ export async function handleProblems(
   env: Env,
   path: string,
 ): Promise<Response | null> {
+  const chunkResponse = await handleProblemData(req, env, path)
+  if (chunkResponse) return chunkResponse
   if (/^\/api\/problems\/[a-z0-9-]{1,80}\/edit$/.test(path))
     await seedProblems(env)
   const url = new URL(req.url)
@@ -260,7 +272,7 @@ export async function handleProblems(
     const predicates: string[] = []
     const bindings: (string | number)[] = []
     predicates.push('deleted_at IS NULL')
-    if (!actor?.isOwner) predicates.push('hidden_at IS NULL')
+
     const kind = url.searchParams.get('kind')
     if (kind !== null) {
       if (kind !== 'program')
@@ -286,9 +298,6 @@ export async function handleProblems(
     })
   }
   const editMatch = path.match(/^\/api\/problems\/([a-z0-9-]{1,80})\/edit$/)
-  const visibilityMatch = path.match(
-    /^\/api\/problems\/([a-z0-9-]{1,80})\/visibility$/,
-  )
   const deleteMatch = path.match(/^\/api\/problems\/([a-z0-9-]{1,80})\/delete$/)
   if (editMatch && (req.method === 'GET' || req.method === 'POST')) {
     const p = await env.DB.prepare(
@@ -296,9 +305,9 @@ export async function handleProblems(
     )
       .bind(editMatch[1])
       .first<Problem>()
-    if (!p || p.deleted_at != null || (p.hidden_at != null && !actor?.isOwner))
+    if (!p || p.deleted_at != null)
       return fail(404, 'not_found', 'Problem not found')
-    const mayEdit = !!actor?.isOwner
+    const mayEdit = canEdit(p, actor)
     if (!mayEdit)
       return req.method === 'GET'
         ? fail(404, 'not_found', 'Problem not found')
@@ -324,9 +333,7 @@ export async function handleProblems(
       if (
         !latest ||
         latest.deleted_at != null ||
-        (latest.hidden_at != null && !refreshedActor?.isOwner) ||
-        !refreshedActor ||
-        !refreshedActor.isOwner
+        !canEdit(latest, refreshedActor)
       )
         return fail(404, 'not_found', 'Problem not found')
       if (
@@ -391,6 +398,12 @@ export async function handleProblems(
     const num = (v: unknown, fallback: number, min: number, max: number) =>
       Math.min(max, Math.max(min, Number(v) || fallback))
     const canonicalTestdata = readTestdata(b.testdata)
+    let parts: string
+    try {
+      parts = partList(canonicalTestdata)
+    } catch {
+      return fail(400, 'invalid_problem', 'Problem chunk references conflict')
+    }
     const limits = {
       timeMs: num(
         (b.limits as Record<string, unknown> | undefined)?.timeMs,
@@ -406,6 +419,14 @@ export async function handleProblems(
       ),
       languages: kind === 'output-only' ? ['output-only'] : ['cpp-native'],
       hasTestdata: canonicalTestdata.groups.some((g) => g.cases.length > 0),
+      testdataBytes: canonicalTestdata.files.reduce(
+        (total, file) => total + testdataFileBytes(file),
+        0,
+      ),
+      caseCount: canonicalTestdata.groups.reduce(
+        (n, g) => n + g.cases.length,
+        0,
+      ),
     }
     const newKey = `problems/${crypto.randomUUID()}/cases.json`
     try {
@@ -420,8 +441,10 @@ export async function handleProblems(
       .bind(p.id)
       .first<Problem>()
     const stillMayEdit =
-      !!current && !!refreshedActor?.isOwner && current.deleted_at == null
-    if (!stillMayEdit) {
+      !!current &&
+      canEdit(current, refreshedActor) &&
+      current.deleted_at == null
+    if (!stillMayEdit || !refreshedActor) {
       await env.BUCKET.delete(newKey)
       return fail(404, 'not_found', 'Problem not found')
     }
@@ -436,11 +459,20 @@ export async function handleProblems(
         'Problem changed; reload before editing',
       )
     }
+    if (parts !== '[]') {
+      const claim = await env.DB.prepare(`SELECT ${claimCondition} AS valid`)
+        .bind(parts, refreshedActor.authId, p.id)
+        .first<{ valid: number }>()
+      if (!claim?.valid) {
+        await env.BUCKET.delete(newKey)
+        return fail(400, 'invalid_problem', 'Problem chunk references conflict')
+      }
+    }
     let update
     try {
       const statements = [
         env.DB.prepare(
-          'UPDATE problems SET title=?,kind=?,statement=?,tags_json=?,cases_key=?,limits_json=?,revision=revision+1 WHERE id=? AND revision=? AND hidden_at IS ? AND deleted_at IS NULL',
+          `UPDATE problems SET title=?,kind=?,statement=?,tags_json=?,cases_key=?,limits_json=?,revision=revision+1 WHERE id=? AND revision=? AND deleted_at IS NULL AND ${claimCondition}`,
         ).bind(
           b.title,
           kind,
@@ -454,7 +486,9 @@ export async function handleProblems(
           JSON.stringify(limits),
           p.id,
           revision,
-          p.hidden_at ?? null,
+          parts,
+          refreshedActor.authId,
+          p.id,
         ),
         env.DB.prepare(
           'UPDATE submissions SET cases_key=? WHERE problem_id=? AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)',
@@ -470,6 +504,7 @@ export async function handleProblems(
           revision + 1,
         ),
       ]
+      statements.push(attachParts(env, parts, p.id, newKey))
       if (!limits.hasTestdata)
         statements.push(
           env.DB.prepare(
@@ -501,13 +536,7 @@ export async function handleProblems(
       .bind(p.id)
       .first<Problem>()
     const finalActor = await getActor(req, env)
-    if (
-      !updated ||
-      updated.deleted_at != null ||
-      (updated.hidden_at != null && !finalActor?.isOwner) ||
-      !finalActor ||
-      !finalActor.isOwner
-    )
+    if (!updated || updated.deleted_at != null || !canEdit(updated, finalActor))
       return fail(404, 'not_found', 'Problem not found')
     if (
       updated.cases_key !== newKey ||
@@ -518,34 +547,19 @@ export async function handleProblems(
         'stale_problem',
         'Problem changed; reload before editing',
       )
+    const deletedParts = await env.DB.prepare(
+      "DELETE FROM testdata_parts WHERE problem_id=? AND id NOT IN(SELECT json_extract(value,'$.id') FROM json_each(?)) AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=?) RETURNING id",
+    )
+      .bind(p.id, parts, p.id, newKey)
+      .all<{ id: string }>()
+    for (const part of deletedParts.results || [])
+      await env.BUCKET.delete(`testdata-parts/${part.id}`)
     return json({
       problem: {
         ...view(updated, finalActor),
         revision: Number(updated?.revision) || revision + 1,
       },
     })
-  }
-  if (visibilityMatch && req.method === 'POST') {
-    if (!actor) return fail(401, 'unauthenticated', 'Sign in is required')
-    if (!actor.isOwner)
-      return fail(403, 'forbidden', 'Problem moderation is not allowed')
-    let b: Record<string, unknown>
-    try {
-      b = await body(req)
-    } catch {
-      return fail(400, 'bad_request', 'Invalid request body')
-    }
-    if (typeof b.hidden !== 'boolean')
-      return fail(400, 'invalid_visibility', 'Hidden must be a boolean')
-    const stamp = b.hidden ? Date.now() : null
-    const result = await env.DB.prepare(
-      'UPDATE problems SET hidden_at=?,hidden_by=?,revision=revision+1 WHERE slug=? AND deleted_at IS NULL',
-    )
-      .bind(stamp, b.hidden ? actor.authId : null, visibilityMatch[1])
-      .run()
-    if (!result.meta?.changes)
-      return fail(404, 'not_found', 'Problem not found')
-    return json({ ok: true })
   }
   if (deleteMatch && req.method === 'POST') {
     if (!actor) return fail(401, 'unauthenticated', 'Sign in is required')
@@ -558,6 +572,11 @@ export async function handleProblems(
       .first<{ id: string; cases_key: string }>()
     if (!target) return fail(404, 'not_found', 'Problem not found')
     const id = target.id
+    const problemParts = await env.DB.prepare(
+      'SELECT id FROM testdata_parts WHERE problem_id=?',
+    )
+      .bind(id)
+      .all<{ id: string }>()
     const ownedObjects = await env.DB.prepare(
       'SELECT source_key FROM submissions WHERE problem_id=?',
     )
@@ -587,6 +606,8 @@ export async function handleProblems(
         )
       await env.DB.batch(statements)
       await env.BUCKET.delete(target.cases_key)
+      for (const part of problemParts.results || [])
+        await env.BUCKET.delete(`testdata-parts/${part.id}`)
       for (const row of ownedObjects.results || [])
         await env.BUCKET.delete(row.source_key)
     } catch {
@@ -597,7 +618,7 @@ export async function handleProblems(
   const match = path.match(/^\/api\/problems\/([a-z0-9-]{1,80})$/)
   if (match && req.method === 'GET') {
     const p = await env.DB.prepare(
-      `SELECT * FROM problems WHERE slug=? AND deleted_at IS NULL ${actor?.isOwner ? '' : 'AND hidden_at IS NULL'}`,
+      'SELECT * FROM problems WHERE slug=? AND deleted_at IS NULL',
     )
       .bind(match[1])
       .first<Problem>()
@@ -644,6 +665,12 @@ export async function handleProblems(
   const num = (v: unknown, fallback: number, min: number, max: number) =>
     Math.min(max, Math.max(min, Number(v) || fallback))
   const canonicalTestdata = readTestdata(b.testdata)
+  let parts: string
+  try {
+    parts = partList(canonicalTestdata)
+  } catch {
+    return fail(400, 'invalid_problem', 'Problem chunk references conflict')
+  }
   const limits = {
     timeMs: num(
       (b.limits as Record<string, unknown> | undefined)?.timeMs,
@@ -659,6 +686,11 @@ export async function handleProblems(
     ),
     languages: kind === 'output-only' ? ['output-only'] : ['cpp-native'],
     hasTestdata: canonicalTestdata.groups.some((g) => g.cases.length > 0),
+    testdataBytes: canonicalTestdata.files.reduce(
+      (total, file) => total + testdataFileBytes(file),
+      0,
+    ),
+    caseCount: canonicalTestdata.groups.reduce((n, g) => n + g.cases.length, 0),
   }
   await env.BUCKET.put(casesKey, JSON.stringify(canonicalTestdata), {
     httpMetadata: { contentType: 'application/json' },
@@ -669,10 +701,10 @@ export async function handleProblems(
     return fail(401, 'unauthenticated', 'Sign in is required')
   }
   try {
-    await env.DB.prepare(
-      'INSERT INTO problems(id,slug,title,kind,statement,tags_json,samples_json,cases_key,limits_json,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-    )
-      .bind(
+    const inserted = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO problems(id,slug,title,kind,statement,tags_json,samples_json,cases_key,limits_json,created_by,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE ${claimCondition}`,
+      ).bind(
         id,
         b.slug,
         b.title,
@@ -688,8 +720,20 @@ export async function handleProblems(
         JSON.stringify(limits),
         refreshedActor.authId,
         createdAt,
+        parts,
+        refreshedActor.authId,
+        id,
+      ),
+      attachParts(env, parts, id, casesKey),
+    ])
+    if (!inserted[0]?.meta?.changes) {
+      await env.BUCKET.delete(casesKey)
+      return fail(
+        409,
+        'invalid_chunk_reference',
+        'One or more chunks are unavailable',
       )
-      .run()
+    }
   } catch {
     const existing = await env.DB.prepare(
       'SELECT id FROM problems WHERE slug=?',
@@ -719,10 +763,9 @@ export async function handleProblems(
         ),
         limits: { timeMs: limits.timeMs, memoryMb: limits.memoryMb },
         hasTestdata: limits.hasTestdata,
+        caseCount: limits.caseCount,
         languages: limits.languages,
-        canEdit: refreshedActor.isOwner,
-        canModerate: refreshedActor.isOwner,
-        hidden: false,
+        canEdit: true,
         revision: 1,
       },
     },

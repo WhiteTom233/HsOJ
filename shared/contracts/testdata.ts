@@ -1,4 +1,10 @@
-export type TestdataFile = { path: string; content: string }
+export type TestdataFile = {
+  path: string
+  content: string
+  createdAt?: string
+  chunks?: { id: string; bytes: number }[]
+  localBlob?: Blob
+}
 export type TestdataCase = {
   input: string
   output: string
@@ -19,6 +25,7 @@ export type Testdata = {
   files: TestdataFile[]
   groups: TestdataGroup[]
   subtasks: boolean
+  folders?: string[]
 }
 export type TestdataLimits = { timeMs: number; memoryMb: number }
 
@@ -26,7 +33,14 @@ const MAX_CASES = 500
 const MAX_FILES = 1100
 const MAX_GROUPS = 100
 const MAX_DEPENDENCIES = 1000
-const MAX_BYTES = 8 * 1024 * 1024
+import { MAX_TESTDATA_BYTES, MAX_CHUNK_BYTES } from './limits'
+
+export function testdataFileBytes(file: TestdataFile): number {
+  if (file.chunks)
+    return file.chunks.reduce((sum, chunk) => sum + chunk.bytes, 0)
+  if (file.localBlob) return file.localBlob.size
+  return encoder.encode(file.content).byteLength
+}
 const CONFIG_NAMES = new Set([
   'problem.json',
   'problem.conf',
@@ -96,7 +110,7 @@ export function validateTestdata(value: unknown): string | null {
   const doc = value as Record<string, unknown>
   if (
     Object.keys(doc).some(
-      (key) => !['files', 'groups', 'subtasks'].includes(key),
+      (key) => !['files', 'groups', 'subtasks', 'folders'].includes(key),
     )
   )
     return '测试数据包含不支持的字段'
@@ -107,25 +121,115 @@ export function validateTestdata(value: unknown): string | null {
   )
     return '测试数据格式无效'
   if (doc.files.length > MAX_FILES) return `文件数量不能超过 ${MAX_FILES}`
+  if (doc.folders !== undefined) {
+    if (!Array.isArray(doc.folders)) return '文件夹列表格式无效'
+    if (doc.folders.length > MAX_FILES) return `文件夹数量不能超过 ${MAX_FILES}`
+  }
   const files = new Map<string, string>()
   let totalBytes = 0
   for (const raw of doc.files) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw))
       return '文件格式无效'
     const file = raw as Record<string, unknown>
-    if (Object.keys(file).some((key) => !['path', 'content'].includes(key)))
+    if (
+      Object.keys(file).some(
+        (key) =>
+          !['path', 'content', 'createdAt', 'chunks', 'localBlob'].includes(
+            key,
+          ),
+      )
+    )
       return '文件包含不支持的字段'
     if (typeof file.path !== 'string' || !isTestdataPath(file.path))
       return '文件路径无效，只允许安全的 .in、.out、.ans 文件和指定配置文件'
+    if (
+      file.createdAt !== undefined &&
+      (typeof file.createdAt !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
+          file.createdAt,
+        ) ||
+        Number.isNaN(Date.parse(file.createdAt)))
+    )
+      return `文件 ${file.path} 的创建时间无效`
     if (typeof file.content !== 'string')
       return `文件 ${file.path} 的内容必须是文本`
+    if (file.localBlob !== undefined && !(file.localBlob instanceof Blob))
+      return `文件 ${file.path} 的本地数据无效`
+    if (file.chunks !== undefined) {
+      if (
+        !Array.isArray(file.chunks) ||
+        !file.chunks.length ||
+        file.chunks.length > 256 ||
+        file.chunks.some(
+          (chunk) =>
+            !chunk ||
+            typeof chunk !== 'object' ||
+            Object.keys(chunk).some((key) => !['id', 'bytes'].includes(key)) ||
+            typeof chunk.id !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+              chunk.id,
+            ) ||
+            !Number.isSafeInteger(chunk.bytes) ||
+            chunk.bytes <= 0 ||
+            chunk.bytes > MAX_CHUNK_BYTES,
+        )
+      )
+        return `文件 ${file.path} 的分块描述无效`
+    }
+    if ((file.chunks || file.localBlob) && file.content !== '')
+      return `文件 ${file.path} 的分块内容必须为空`
+    if (file.chunks && file.localBlob)
+      return `文件 ${file.path} 不能同时使用分块和本地数据`
     const key = file.path.toLocaleLowerCase()
     if (files.has(key)) return `文件名重复：${file.path}`
     files.set(key, file.path)
-    const bytes = encoder.encode(file.content).byteLength
-    if (bytes > MAX_BYTES) return `文件 ${file.path} 超过 8 MiB`
+    const lowerPath = key
+    if (
+      [...files.keys()].some(
+        (existing) =>
+          existing !== lowerPath &&
+          (existing.startsWith(`${lowerPath}/`) ||
+            lowerPath.startsWith(`${existing}/`)),
+      )
+    )
+      return `文件路径冲突：${file.path}`
+    const bytes = testdataFileBytes(file as unknown as TestdataFile)
+    if (bytes > MAX_TESTDATA_BYTES) return `文件 ${file.path} 超过 1 GiB`
     totalBytes += bytes
-    if (totalBytes > MAX_BYTES) return '测试数据总大小不能超过 8 MiB'
+    if (totalBytes > MAX_TESTDATA_BYTES) return '测试数据总大小不能超过 1 GiB'
+  }
+  const folderSet = new Set<string>()
+  for (const folder of (doc.folders ?? []) as unknown[]) {
+    if (
+      typeof folder !== 'string' ||
+      !folder ||
+      folder.length > 240 ||
+      folder.startsWith('/') ||
+      folder.includes('\\') ||
+      /[\u0000-\u001f\u007f]/.test(folder)
+    )
+      return '文件夹路径无效'
+    const parts = folder.split('/')
+    if (
+      parts.some(
+        (part) =>
+          !part ||
+          part === '.' ||
+          part === '..' ||
+          (part.startsWith('.') && !CONFIG_NAMES.has(part.toLowerCase())) ||
+          !/^[\p{L}\p{N}_. -]+$/u.test(part),
+      )
+    )
+      return '文件夹路径无效'
+    const normalized = folder.toLocaleLowerCase()
+    if (folderSet.has(normalized)) return `文件夹重复：${folder}`
+    folderSet.add(normalized)
+    if (
+      [...files.keys()].some(
+        (file) => file === normalized || normalized.startsWith(`${file}/`),
+      )
+    )
+      return `文件夹与文件路径冲突：${folder}`
   }
   if (!doc.groups.length || doc.groups.length > MAX_GROUPS)
     return `测试点分组数量必须在 1 到 ${MAX_GROUPS} 之间`

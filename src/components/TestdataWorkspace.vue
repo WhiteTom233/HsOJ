@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import TestdataFiles from './TestdataFiles.vue'
 import { pairPaths } from '../sites/testdata'
+import { testdataFileBytes } from '../../shared/contracts/testdata'
+import { testdataFileBlob } from '../sites/testdata-transfer'
 import { isTestdataPath } from '../../shared/contracts/testdata'
 import type {
   Testdata,
@@ -12,7 +14,15 @@ import type {
 
 const model = defineModel<Testdata>({ required: true })
 const filesPane = ref<InstanceType<typeof TestdataFiles> | null>(null)
-defineExpose({ hasPending: () => Boolean(filesPane.value?.pending) })
+defineExpose({
+  hasPending: () =>
+    Boolean(
+      filesPane.value?.pending ||
+      (editing.value &&
+        (editing.value.input !== editing.value.beforeInput ||
+          editing.value.output !== editing.value.beforeOutput)),
+    ),
+})
 const limits = defineModel<TestdataLimits>('limits', { required: true })
 const status = ref('')
 const expanded = ref<Set<string>>(
@@ -28,6 +38,7 @@ const editing = ref<{
   beforeInput: string
   beforeOutput: string
 } | null>(null)
+const previewLimit = 10 * 1024 * 1024
 const selected = ref(new Set<string>())
 const batchTime = ref<number | undefined>(),
   batchMemory = ref<number | undefined>()
@@ -53,8 +64,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', resizeMove)
   window.removeEventListener('pointerup', stopResize)
 })
-const fileContent = (path: string) =>
-  model.value.files.find((f) => f.path === path)?.content ?? ''
+const fileBytes = (path: string) => {
+  const file = model.value.files.find((item) => item.path === path)
+  return file ? testdataFileBytes(file) : 0
+}
 watch(
   () => {
     const draft = editing.value
@@ -207,51 +220,61 @@ function onCaseFileDrop(
     status.value = '无法读取拖入的文件路径'
   }
 }
-function beginEdit(g: TestdataGroup, index: number) {
-  if (editing.value) finishEdit(true)
+async function beginEdit(g: TestdataGroup, index: number) {
+  if (editing.value) finishEdit(false)
   const c = g.cases[index]!
-  const input = fileContent(c.input),
-    output = fileContent(c.output)
-  editing.value = {
-    groupId: g.id,
-    index,
-    inputPath: c.input,
-    outputPath: c.output,
-    input,
-    output,
-    beforeInput: input,
-    beforeOutput: output,
+  const inputFile = model.value.files.find((f) => f.path === c.input)
+  const outputFile = model.value.files.find((f) => f.path === c.output)
+  if (!inputFile || !outputFile) return
+  if (
+    testdataFileBytes(inputFile) > previewLimit ||
+    testdataFileBytes(outputFile) > previewLimit
+  ) {
+    status.value = '单个文件超过 10 MiB，只能下载后编辑，再从文件树替换'
+    return
+  }
+  try {
+    const [inputBlob, outputBlob] = await Promise.all([
+      testdataFileBlob(inputFile),
+      testdataFileBlob(outputFile),
+    ])
+    const input = await inputBlob.text(),
+      output = await outputBlob.text()
+    editing.value = {
+      groupId: g.id,
+      index,
+      inputPath: c.input,
+      outputPath: c.output,
+      input,
+      output,
+      beforeInput: input,
+      beforeOutput: output,
+    }
+  } catch (error) {
+    status.value = `无法载入测试点文件：${(error as Error).message}`
   }
 }
 function finishEdit(save: boolean) {
   const draft = editing.value
   if (!draft) return
-  const group = model.value.groups.find((g) => g.id === draft.groupId)
-  const item = group?.cases[draft.index]
-  if (item) {
-    const inputFile = model.value.files.find((f) => f.path === draft.inputPath)
-    const outputFile = model.value.files.find(
-      (f) => f.path === draft.outputPath,
-    )
-    if (inputFile) inputFile.content = save ? draft.input : draft.beforeInput
-    if (outputFile)
-      outputFile.content = save ? draft.output : draft.beforeOutput
+  if (save) {
+    for (const [path, text, before] of [
+      [draft.inputPath, draft.input, draft.beforeInput],
+      [draft.outputPath, draft.output, draft.beforeOutput],
+    ] as const) {
+      if (text === before) continue
+      const file = model.value.files.find((f) => f.path === path)
+      if (file) {
+        file.content = text
+        delete file.chunks
+        delete file.localBlob
+      }
+    }
   }
   editing.value = null
   status.value = save
     ? '测试点内容已更新；保存题目时一并提交'
     : '已放弃本次编辑'
-}
-function syncEdit() {
-  const draft = editing.value
-  if (!draft) return
-  const group = model.value.groups.find((g) => g.id === draft.groupId)
-  const item = group?.cases[draft.index]
-  if (!item) return
-  const inputFile = model.value.files.find((f) => f.path === draft.inputPath)
-  const outputFile = model.value.files.find((f) => f.path === draft.outputPath)
-  if (inputFile) inputFile.content = draft.input
-  if (outputFile) outputFile.content = draft.output
 }
 function toggleCase(key: string) {
   selected.value.has(key) ? selected.value.delete(key) : selected.value.add(key)
@@ -338,16 +361,7 @@ function replacePath(
   if (path) {
     g.cases[i]![kind] = path
     if (editing.value?.groupId === g.id && editing.value.index === i) {
-      const content = fileContent(path)
-      if (kind === 'input') {
-        editing.value.inputPath = path
-        editing.value.input = content
-        editing.value.beforeInput = content
-      } else {
-        editing.value.outputPath = path
-        editing.value.output = content
-        editing.value.beforeOutput = content
-      }
+      editing.value = null
     }
   }
 }
@@ -370,20 +384,24 @@ async function downloadSelected() {
     ),
   )
   if (!rows.length) return
-  const JSZip = (await import('jszip')).default,
-    zip = new JSZip()
-  for (const { c } of rows)
-    for (const path of [c.input, c.output]) {
-      const file = model.value.files.find((f) => f.path === path)
-      if (file) zip.file(path, file.content)
-    }
-  const blob = await zip.generateAsync({ type: 'blob' }),
-    url = URL.createObjectURL(blob),
-    a = document.createElement('a')
-  a.href = url
-  a.download = 'testdata.zip'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  try {
+    const JSZip = (await import('jszip')).default,
+      zip = new JSZip()
+    for (const { c } of rows)
+      for (const path of [c.input, c.output]) {
+        const file = model.value.files.find((f) => f.path === path)
+        if (file) zip.file(path, await testdataFileBlob(file))
+      }
+    const blob = await zip.generateAsync({ type: 'blob' }),
+      url = URL.createObjectURL(blob),
+      a = document.createElement('a')
+    a.href = url
+    a.download = 'testdata.zip'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (error) {
+    status.value = `下载测试点失败：${(error as Error).message}`
+  }
 }
 function moveGroup(index: number, delta: number) {
   const next = index + delta
@@ -684,8 +702,8 @@ function toggleDep(group: TestdataGroup, dep: string) {
                   ><span>{{ item.input }}</span
                   ><span>{{ item.output }}</span
                   ><span
-                    >{{ fileContent(item.input).length }} /
-                    {{ fileContent(item.output).length }} 字符</span
+                    >{{ fileBytes(item.input) }} /
+                    {{ fileBytes(item.output) }} 字节</span
                   >
                 </button>
                 <template
@@ -741,7 +759,6 @@ function toggleDep(group: TestdataGroup, dep: string) {
                       >输入<textarea
                         v-model="editing.input"
                         spellcheck="false"
-                        @input="syncEdit"
                       ></textarea></label
                     ><label
                       @dragover.prevent
@@ -749,7 +766,6 @@ function toggleDep(group: TestdataGroup, dep: string) {
                       >输出<textarea
                         v-model="editing.output"
                         spellcheck="false"
-                        @input="syncEdit"
                       ></textarea></label
                     ><label
                       >时间覆盖（ms）<input

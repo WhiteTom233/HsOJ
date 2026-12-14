@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { testdataFileBytes } from '../../shared/contracts/testdata'
 import type {
   Testdata,
   TestdataFile,
@@ -13,6 +14,19 @@ import {
   safeTestdataPath,
 } from '../sites/testdata'
 import { recognizeTestdata } from '../sites/testdata-import'
+import { testdataFileBlob } from '../sites/testdata-transfer'
+import FileManager from '../features/file-manager/FileManager.vue'
+import {
+  getFileManagerClipboard,
+  clearFileManagerClipboard,
+} from '../features/file-manager/clipboard'
+import {
+  fileEntries,
+  expandPaths,
+  applyFileOperation,
+  joinPath,
+} from '../sites/problem-file-tree'
+import type { FileManagerEntry } from '../features/file-manager/types'
 const recognition = ref<ReturnType<typeof recognizeTestdata> | null>(null)
 const stagedFiles = ref<TestdataFile[] | null>(null)
 const skipped = ref(0)
@@ -21,14 +35,11 @@ const pending = computed(
   () =>
     importing.value ||
     !!stagedFiles.value ||
-    Boolean(
-      preview.value &&
-      testdata.value.files.find((f) => f.path === preview.value!.path)
-        ?.content !== preview.value.content,
-    ),
+    Boolean(preview.value && preview.value.content !== editorOriginal.value),
 )
 defineExpose({ pending })
 const skippedPaths = ref<string[]>([])
+const editorOriginal = ref<string | null>(null)
 
 const props = defineProps<{ modelValue: Testdata; limits: TestdataLimits }>()
 const emit = defineEmits<{
@@ -36,30 +47,185 @@ const emit = defineEmits<{
   'update:limits': [value: TestdataLimits]
 }>()
 const testdata = computed(() => props.modelValue)
-const folders = computed(() =>
-  [
-    ...new Set(
-      testdata.value.files.flatMap((f) => {
-        const parts = f.path.split('/')
-        return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'))
-      }),
-    ),
-  ].sort(naturalPathSort),
-)
 const selected = ref<string[]>([]),
   currentFolder = ref(''),
   error = ref(''),
   preview = ref<TestdataFile | null>(null),
   dragging = ref(false)
-const rows = computed(() =>
-  testdata.value.files
-    .filter((f) =>
-      f.path.includes('/')
-        ? f.path.slice(0, f.path.lastIndexOf('/')) === currentFolder.value
-        : currentFolder.value === '',
-    )
-    .sort((a, b) => naturalPathSort(a.path, b.path)),
-)
+const testdataSpace = `testdata-${Math.random().toString(36).slice(2)}`
+const entries = computed(() => fileEntries(testdata.value, currentFolder.value))
+const managerActions = computed(() => [
+  { key: 'mkdir', label: '新建文件夹' },
+  { key: 'new-file', label: '新建文本测试文件' },
+  { key: 'upload', label: '上传文件' },
+  { key: 'upload-folder', label: '上传文件夹' },
+  { key: 'upload-zip', label: '导入 ZIP' },
+  { key: 'paste', label: '粘贴' },
+])
+function actionsForEntry(entry: FileManagerEntry | null) {
+  if (!entry) return managerActions.value
+  return [
+    { key: 'open', label: '打开/编辑' },
+    { key: 'copy', label: '复制' },
+    { key: 'cut', label: '剪切' },
+    { key: 'download', label: '下载' },
+    { key: 'move', label: '移动到…' },
+    { key: 'rename', label: '重命名' },
+    { key: 'properties', label: '属性/引用' },
+    { key: 'import', label: '识别导入' },
+    { key: 'delete', label: '永久删除' },
+  ]
+}
+function performOperation(
+  op: Parameters<typeof applyFileOperation>[1],
+): boolean {
+  try {
+    emit('update:modelValue', applyFileOperation(testdata.value, op))
+    error.value = ''
+    selected.value = []
+    return true
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '文件操作失败'
+    return false
+  }
+}
+function pathsOf(items: FileManagerEntry[]) {
+  return expandPaths(
+    testdata.value,
+    items.map((item) => item.id),
+  )
+}
+function onManagerAction(key: string, items: FileManagerEntry[]) {
+  const rowPaths = items.map((item) => item.path)
+  const paths = pathsOf(items)
+  if (key === 'open') {
+    if (items[0]?.kind === 'directory') {
+      currentFolder.value = items[0].path
+      selected.value = []
+      return
+    }
+    const f = testdata.value.files.find((x) => x.path === paths[0])
+    if (f) void openFile(f)
+    return
+  }
+  if (key === 'new-file') {
+    const name = prompt('文件名')
+    if (!name) return
+    if (name.includes('/') || !safeTestdataPath(name)) {
+      error.value = '文件名无效'
+      return
+    }
+    const path = joinPath(currentFolder.value, name)
+    if (
+      testdata.value.files.some(
+        (f) => f.path.toLowerCase() === path.toLowerCase(),
+      ) ||
+      entries.value.some((e) => e.path.toLowerCase() === path.toLowerCase())
+    ) {
+      error.value = '路径已存在'
+      return
+    }
+    const file = { path, content: '', createdAt: new Date().toISOString() }
+    emit('update:modelValue', {
+      ...testdata.value,
+      files: [...testdata.value.files, file],
+    })
+    selected.value = []
+    preview.value = { ...file }
+    editorOriginal.value = ''
+    return
+  }
+  if (key === 'mkdir') {
+    const name = prompt('文件夹名')
+    if (name)
+      performOperation({
+        type: 'mkdir',
+        path: joinPath(currentFolder.value, name),
+      })
+    return
+  }
+  if (key === 'rename') {
+    const path = rowPaths[0]
+    if (!path) return
+    const name = prompt('新名称', path.split('/').pop())
+    if (name) {
+      const succeeded = performOperation({
+        type: 'rename',
+        path,
+        to: joinPath(
+          path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '',
+          name,
+        ),
+      })
+      if (
+        succeeded &&
+        preview.value &&
+        (preview.value.path === path ||
+          preview.value.path.startsWith(path + '/'))
+      ) {
+        preview.value = null
+        editorOriginal.value = null
+      }
+    }
+    return
+  }
+  if (key === 'delete') {
+    if (!confirm(`永久删除所选 ${rowPaths.length} 项？`)) return
+    performOperation({ type: 'delete', paths: rowPaths })
+    if (preview.value && paths.includes(preview.value.path)) {
+      preview.value = null
+      editorOriginal.value = null
+    }
+    return
+  }
+  if (key === 'download') {
+    void download(paths)
+    return
+  }
+  if (key === 'import') {
+    selected.value = paths
+    recognizeSelected()
+    return
+  }
+  if (key === 'move') {
+    const directory = prompt('目标文件夹路径', currentFolder.value)
+    if (directory !== null) {
+      performOperation({ type: 'move', paths: rowPaths, directory })
+      if (preview.value && paths.includes(preview.value.path)) {
+        preview.value = null
+        editorOriginal.value = null
+      }
+    }
+    return
+  }
+  if (key === 'properties') {
+    error.value = `${paths[0] || '所选项目'} · ${paths.length} 个文件 · ${paths.reduce((n, p) => n + (refs.value[p] || 0), 0)} 个引用`
+    return
+  }
+  if (key === 'paste') {
+    const clip = getFileManagerClipboard()
+    if (!clip) return
+    if (clip.space !== testdataSpace) {
+      error.value = '剪贴板不属于当前测试数据'
+      return
+    }
+    const succeeded = performOperation({
+      type: clip.mode === 'cut' ? 'move' : 'copy',
+      paths: clip.entries.map((e) => e.path),
+      directory: currentFolder.value,
+    })
+    if (succeeded && clip.mode === 'cut')
+      clearFileManagerClipboard(clip.space, clip.nonce)
+    return
+  }
+  if (key === 'upload' || key === 'upload-folder' || key === 'upload-zip')
+    document.getElementById(`testdata-${key}`)?.click()
+}
+function managerDrag(event: DragEvent, items: FileManagerEntry[]) {
+  const paths = pathsOf(items)
+  event.dataTransfer?.setData('application/x-hsoj-paths', JSON.stringify(paths))
+  event.dataTransfer?.setData('text/plain', paths.join('\n'))
+}
 const refs = computed(() => {
   const result: Record<string, number> = {}
   for (const group of testdata.value.groups)
@@ -77,63 +243,33 @@ function update(
 }
 function replace(path: string, content: string) {
   update(
-    testdata.value.files.map((f) => (f.path === path ? { ...f, content } : f)),
+    testdata.value.files.map((f) => {
+      if (f.path !== path) return f
+      const { localBlob: _localBlob, chunks: _chunks, ...rest } = f
+      return { ...rest, content }
+    }),
   )
   preview.value = null
+  editorOriginal.value = null
 }
-function rename(path: string) {
-  const next = prompt('新文件路径', path)
-  if (!next || next === path) return
-  const extension = /\.(in|out|ans)$/i.exec(path)?.[1]?.toLowerCase()
-  if (
-    extension &&
-    /\.(in|out|ans)$/i.exec(next)?.[1]?.toLowerCase() !== extension
-  ) {
-    error.value = '不能在重命名时更改 .in、.out 或 .ans 文件类型'
+async function openFile(file: TestdataFile) {
+  if (testdataFileBytes(file) > 10 * 1024 * 1024) {
+    error.value = '文件较大，无法在线预览；请使用下载操作获取完整文件。'
     return
   }
-  if (
-    !safeTestdataPath(next) ||
-    testdata.value.files.some(
-      (f) => f.path.toLowerCase() === next.toLowerCase(),
-    )
-  ) {
-    error.value = '路径不安全或已存在'
-    return
+  try {
+    const blob = await testdataFileBlob(file)
+    const content = await blob.text()
+    preview.value = { ...file, content }
+    editorOriginal.value = content
+    error.value = ''
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '无法打开文件'
   }
-  update(
-    testdata.value.files.map((f) =>
-      f.path === path ? { ...f, path: next } : f,
-    ),
-    testdata.value.groups.map((g) => ({
-      ...g,
-      cases: g.cases.map((c) => ({
-        ...c,
-        input: c.input === path ? next : c.input,
-        output: c.output === path ? next : c.output,
-      })),
-    })),
-  )
 }
-function remove(paths: string[]) {
-  if (!paths.length) return
-  const referenced = paths.filter((p) => refs.value[p])
-  if (
-    !confirm(
-      `永久删除 ${paths.length} 个文件？${referenced.length ? `其中 ${referenced.length} 个仍被测试组引用，相关引用也会删除。` : ''}`,
-    )
-  )
-    return
-  const set = new Set(paths)
-  update(
-    testdata.value.files.filter((f) => !set.has(f.path)),
-    testdata.value.groups.map((g) => ({
-      ...g,
-      cases: g.cases.filter((c) => !set.has(c.input) && !set.has(c.output)),
-    })),
-  )
-  selected.value = []
-  preview.value = null
+function recognizeAndSelect() {
+  selected.value = expandPaths(testdata.value, selected.value)
+  recognizeSelected()
 }
 async function importFiles(input: FileList | File[]) {
   error.value = ''
@@ -141,9 +277,14 @@ async function importFiles(input: FileList | File[]) {
   try {
     const files = Array.from(input)
     const skippedEntries: string[] = []
-    const accepted = await readImportFiles(files, (path) =>
+    const parsed = await readImportFiles(files, (path) =>
       skippedEntries.push(path),
     )
+    const accepted = parsed.map((file) => ({
+      ...file,
+      path: joinPath(currentFolder.value, file.path),
+      createdAt: new Date().toISOString(),
+    }))
     if (!accepted.length) throw Error('没有找到可导入的数据或配置文件')
     const existing = new Set(
       testdata.value.files.map((f) => f.path.toLowerCase()),
@@ -201,11 +342,11 @@ function applyImport() {
     return
   }
   const combinedBytes = [...testdata.value.files, ...stagedFiles.value].reduce(
-    (total, file) => total + new TextEncoder().encode(file.content).byteLength,
+    (total, file) => total + testdataFileBytes(file),
     0,
   )
   if (combinedBytes > MAX_TESTDATA_BYTES) {
-    error.value = '文件总大小超过 8 MiB 限制'
+    error.value = '文件总大小超过 1 GiB 限制'
     return
   }
   const changed = new Map(stagedFiles.value.map((f) => [f.path, f.content]))
@@ -240,11 +381,11 @@ function addStagedFiles() {
     return
   }
   const combinedBytes = [...testdata.value.files, ...stagedFiles.value].reduce(
-    (total, file) => total + new TextEncoder().encode(file.content).byteLength,
+    (total, file) => total + testdataFileBytes(file),
     0,
   )
   if (combinedBytes > MAX_TESTDATA_BYTES) {
-    error.value = '文件总大小超过 8 MiB 限制'
+    error.value = '文件总大小超过 1 GiB 限制'
     return
   }
   update(
@@ -273,31 +414,13 @@ function recognizeSelected() {
   skipped.value = 0
 }
 
-function createFile() {
-  const path = prompt('文件路径')
-  if (!path) return
-  if (
-    !safeTestdataPath(path) ||
-    testdata.value.files.some(
-      (f) => f.path.toLowerCase() === path.toLowerCase(),
-    )
-  ) {
-    error.value = '路径不安全或已存在'
-    return
-  }
-  update(
-    [...testdata.value.files, { path, content: '' }].sort((a, b) =>
-      naturalPathSort(a.path, b.path),
-    ),
-  )
-}
 async function download(paths: string[]) {
   if (paths.length > 1) {
     const JSZip = (await import('jszip')).default
     const zip = new JSZip()
     for (const path of paths) {
       const file = testdata.value.files.find((f) => f.path === path)
-      if (file) zip.file(file.path, file.content)
+      if (file) zip.file(file.path, await testdataFileBlob(file))
     }
     const blob = await zip.generateAsync({ type: 'blob' })
     const a = window.document.createElement('a')
@@ -311,9 +434,7 @@ async function download(paths: string[]) {
     const file = testdata.value.files.find((f) => f.path === path)
     if (!file) continue
     const a = window.document.createElement('a')
-    a.href = URL.createObjectURL(
-      new Blob([file.content], { type: 'text/plain;charset=utf-8' }),
-    )
+    a.href = URL.createObjectURL(await testdataFileBlob(file))
     a.download = path.split('/').pop() || path
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 1000)
@@ -333,26 +454,23 @@ function onDrop(e: DragEvent) {
   }
   if (e.dataTransfer?.files.length) void importFiles(e.dataTransfer.files)
 }
-function dragPaths(event: DragEvent, paths: string[]) {
-  event.dataTransfer?.setData('application/x-hsoj-paths', JSON.stringify(paths))
-  event.dataTransfer?.setData('text/plain', paths.join('\n'))
-  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'copy'
-}
 </script>
 
 <template>
   <section
     class="files-pane"
+    @drop.prevent="onDrop"
     @dragover.prevent="dragging = true"
     @dragleave="dragging = false"
-    @drop.prevent="onDrop"
   >
     <header>
       <strong>测试数据文件</strong
       ><span>{{ testdata.files.length }} / {{ MAX_TESTDATA_FILES }}</span
-      ><button type="button" @click="createFile">新建</button
+      ><button type="button" @click="onManagerAction('new-file', [])">
+        新建</button
       ><label class="button"
         >上传文件<input
+          id="testdata-upload"
           type="file"
           multiple
           @change="
@@ -364,6 +482,7 @@ function dragPaths(event: DragEvent, paths: string[]) {
           " /></label
       ><label class="button"
         >上传文件夹<input
+          id="testdata-upload-folder"
           type="file"
           multiple
           webkitdirectory
@@ -376,6 +495,7 @@ function dragPaths(event: DragEvent, paths: string[]) {
           " /></label
       ><label class="button"
         >导入 ZIP<input
+          id="testdata-upload-zip"
           type="file"
           accept=".zip,application/zip"
           multiple
@@ -389,19 +509,24 @@ function dragPaths(event: DragEvent, paths: string[]) {
       ><button
         type="button"
         :disabled="!selected.length"
-        @click="download(selected)"
+        @click="download(expandPaths(testdata, selected))"
       >
         下载所选</button
       ><button
         type="button"
         :disabled="!selected.length"
-        @click="remove(selected)"
+        @click="
+          onManagerAction(
+            'delete',
+            entries.filter((e) => selected.includes(e.id)),
+          )
+        "
       >
         删除所选</button
       ><button
         type="button"
         :disabled="!testdata.files.length || !!stagedFiles"
-        @click="recognizeSelected"
+        @click="recognizeAndSelect"
       >
         批量识别导入
       </button>
@@ -425,7 +550,7 @@ function dragPaths(event: DragEvent, paths: string[]) {
           分）
         </li>
       </ul>
-      <span>总大小限制：8 MiB；最多 {{ MAX_TESTDATA_FILES }} 个文件</span>
+      <span>总大小限制：1 GiB；最多 {{ MAX_TESTDATA_FILES }} 个文件</span>
       <ul v-if="recognition.warnings.length">
         <li v-for="warning in recognition.warnings" :key="warning">
           {{ warning }}
@@ -454,57 +579,24 @@ function dragPaths(event: DragEvent, paths: string[]) {
     </aside>
     <div v-if="dragging" class="drop-hint">拖放文件或文件夹到此处</div>
     <div class="file-layout">
-      <nav>
-        <button
-          type="button"
-          :class="{ active: !currentFolder }"
-          @click="currentFolder = ''"
-        >
-          全部文件</button
-        ><button
-          type="button"
-          v-for="folder in folders"
-          :key="folder"
-          :class="{ active: currentFolder === folder }"
-          draggable="true"
-          @dragstart="
-            dragPaths(
-              $event,
-              testdata.files
-                .filter((f) => f.path.startsWith(folder + '/'))
-                .map((f) => f.path),
-            )
-          "
-          @click="currentFolder = folder"
-        >
-          📁 {{ folder }}
-        </button>
-      </nav>
-      <div class="file-list">
-        <div
-          v-for="file in rows"
-          :key="file.path"
-          class="file-row"
-          draggable="true"
-          @dragstart="
-            dragPaths(
-              $event,
-              selected.includes(file.path) ? selected : [file.path],
-            )
-          "
-        >
-          <input v-model="selected" type="checkbox" :value="file.path" /><button
-            type="button"
-            class="filename"
-            @click="preview = { ...file }"
-          >
-            {{ file.path.split('/').pop() }}</button
-          ><small>{{ refs[file.path] || 0 }} 引用</small
-          ><button type="button" @click="rename(file.path)">重命名</button
-          ><button type="button" @click="remove([file.path])">删除</button>
-        </div>
-        <p v-if="!rows.length" class="muted">此目录没有文件</p>
-      </div>
+      <FileManager
+        :entries="entries"
+        :directory="currentFolder"
+        :space="testdataSpace"
+        density="compact"
+        :draggable="true"
+        :selected-ids="selected"
+        :actions-for-entry="actionsForEntry"
+        :empty-actions="managerActions"
+        configurable-columns
+        :initial-columns="[]"
+        @update:selected-ids="selected = $event"
+        @navigate="currentFolder = $event"
+        @action="onManagerAction"
+        @dragstart="managerDrag"
+      >
+        <template #references="{ entry }">{{ refs[entry.path] || 0 }}</template>
+      </FileManager>
     </div>
     <div v-if="preview" class="editor">
       <div>
@@ -573,8 +665,9 @@ function dragPaths(event: DragEvent, paths: string[]) {
   display: none;
 }
 .file-layout {
-  display: grid;
-  grid-template-columns: minmax(70px, 30%) minmax(0, 1fr);
+  display: block;
+  min-width: 0;
+  width: 100%;
   min-height: 190px;
   margin-top: 10px;
   border-top: 1px solid #e5e8eb;
@@ -582,62 +675,6 @@ function dragPaths(event: DragEvent, paths: string[]) {
 .files-pane {
   min-width: 0;
   padding: 8px;
-}
-.file-list,
-nav {
-  min-width: 0;
-  padding: 5px;
-}
-.file-row {
-  flex-wrap: wrap;
-  gap: 4px;
-  font-size: 12px;
-}
-.filename {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-nav {
-  padding: 8px;
-  border-right: 1px solid #e5e8eb;
-}
-nav button {
-  display: block;
-  width: 100%;
-  text-align: left;
-  border: 0;
-}
-.active {
-  background: #edf3f8 !important;
-}
-.file-list {
-  padding: 8px;
-}
-.file-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px;
-  border-bottom: 1px solid #f0f1f2;
-}
-.filename {
-  border: 0 !important;
-  margin-right: auto;
-}
-.file-row small,
-.muted {
-  color: #68737d;
-}
-.editor {
-  border-top: 1px solid #ddd;
-  padding-top: 8px;
-}
-.editor textarea {
-  width: 100%;
-  height: 230px;
-  margin-top: 8px;
-  resize: vertical;
-  font: 13px/1.5 monospace;
 }
 .error {
   color: #b42318;
@@ -650,5 +687,16 @@ nav button {
 }
 .files-pane header button:disabled {
   opacity: 0.5;
+}
+</style>
+
+<style scoped>
+.editor textarea {
+  width: 100%;
+  min-height: 220px;
+  font: 13px/1.5 monospace;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
 }
 </style>

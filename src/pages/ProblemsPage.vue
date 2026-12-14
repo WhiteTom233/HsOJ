@@ -14,7 +14,6 @@ type Problem = {
   limits: { timeMs: number; memoryMb: number }
   sampleCases: { input: string; output: string }[]
   languages: string[]
-  hidden?: boolean
 }
 const problems = ref<Problem[]>([]),
   nextOffset = ref<number | null>(0),
@@ -104,10 +103,7 @@ watch(
         <span
           ><RouterLink :to="`/problems/${encodeURIComponent(p.slug)}`"
             ><strong>{{ p.title }}</strong
-            ><small
-              >{{ p.slug }}
-              <em v-if="p.hidden" class="hidden-tag">· 已隐藏</em></small
-            ></RouterLink
+            ><small>{{ p.slug }} </small></RouterLink
           ></span
         ><span>{{ p.kind === 'output-only' ? '仅输出' : '编程题' }}</span
         ><span
@@ -155,12 +151,6 @@ watch(
 .search-row input {
   flex: 1;
   min-width: 0;
-}
-.hidden-tag {
-  color: var(--muted);
-}
-.hidden-tag {
-  font-style: normal;
 }
 .problem-list-row {
   grid-template-columns:

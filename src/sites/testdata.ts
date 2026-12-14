@@ -6,7 +6,9 @@ import {
 
 export const MAX_TESTDATA_FILES = 1100
 export const MAX_TESTDATA_CASES = 500
-export const MAX_TESTDATA_BYTES = 8 * 1024 * 1024
+export { MAX_TESTDATA_BYTES } from '../../shared/contracts/limits'
+import { MAX_TESTDATA_BYTES } from '../../shared/contracts/limits'
+const LARGE_FILE_BYTES = 64 * 1024
 
 export function naturalPathSort(a: string, b: string): number {
   return (
@@ -62,18 +64,18 @@ export async function readImportFiles(
   const JSZip = (await import('jszip')).default
   const result: TestdataFile[] = []
   let total = 0
-  const add = (path: string, content: string) => {
+  const add = (path: string, content: string, localBlob?: Blob) => {
     if (!safeTestdataPath(path)) throw new Error(`不安全的文件路径：${path}`)
-    total += new TextEncoder().encode(content).byteLength
-    if (total > MAX_TESTDATA_BYTES) throw new Error('导入内容超过 8 MiB 限制')
-    result.push({ path, content })
+    total += localBlob?.size ?? new TextEncoder().encode(content).byteLength
+    if (total > MAX_TESTDATA_BYTES) throw new Error('导入内容超过 1 GiB 限制')
+    result.push({ path, content, ...(localBlob ? { localBlob } : {}) })
     if (result.length > MAX_TESTDATA_FILES)
       throw new Error('文件数量超过 1100 个限制')
   }
   for (const file of files) {
     if (/\.zip$/i.test(file.name)) {
-      if (file.size > 16 * 1024 * 1024)
-        throw new Error('ZIP 文件超过 16 MiB 限制')
+      if (file.size > MAX_TESTDATA_BYTES)
+        throw new Error('ZIP 文件超过 1 GiB 限制')
       const zip = await JSZip.loadAsync(await file.arrayBuffer())
       for (const [path, entry] of Object.entries(zip.files)) {
         if (entry.dir) continue
@@ -96,7 +98,35 @@ export async function readImportFiles(
             ._data?.uncompressedSize ?? 0
         if (size > MAX_TESTDATA_BYTES || size + total > MAX_TESTDATA_BYTES)
           throw new Error('ZIP 内文件超过限制')
-        add(path, await entry.async('string'))
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          const chunks: ArrayBuffer[] = []
+          let received = 0
+          const stream = (
+            entry as typeof entry & {
+              internalStream(type: 'uint8array'): {
+                on(event: string, callback: (chunk: Uint8Array) => void): any
+                pause(): void
+                resume(): void
+              }
+            }
+          )
+            .internalStream('uint8array')
+            .on('data', (chunk: Uint8Array) => {
+              received += chunk.byteLength
+              if (received + total > MAX_TESTDATA_BYTES) {
+                stream.pause()
+                reject(new Error('导入内容超过 1 GiB 限制'))
+                return
+              }
+              chunks.push(chunk.slice().buffer as ArrayBuffer)
+            })
+            .on('error', reject)
+            .on('end', () => resolve(new Blob(chunks)))
+          stream.resume()
+        })
+        if (blob.size > LARGE_FILE_BYTES && /\.(in|out|ans)$/i.test(path))
+          add(path, '', blob)
+        else add(path, await blob.text())
       }
     } else {
       const path =
@@ -104,8 +134,10 @@ export async function readImportFiles(
         file.name
       if (safeTestdataPath(path)) {
         if (file.size + total > MAX_TESTDATA_BYTES)
-          throw new Error('导入内容超过 8 MiB 限制')
-        add(path, await file.text())
+          throw new Error('导入内容超过 1 GiB 限制')
+        if (file.size > LARGE_FILE_BYTES && /\.(in|out|ans)$/i.test(path))
+          add(path, '', file)
+        else add(path, await file.text())
       } else if (validArchivePath(path)) onSkipped?.(path)
       else throw new Error(`不安全的文件路径：${path}`)
     }

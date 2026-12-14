@@ -1,14 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
-import {
-  onBeforeRouteLeave,
-  onBeforeRouteUpdate,
-  RouterLink,
-  useRoute,
-  useRouter,
-} from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import TestdataWorkspace from '../components/TestdataWorkspace.vue'
-import ProblemMarkdownView from '../components/ProblemMarkdownView.vue'
+import ProblemMarkdownEditor from '../components/ProblemMarkdownEditor.vue'
+import { prepareTestdata } from '../sites/testdata-transfer'
 import {
   emptyTestdata,
   readTestdata,
@@ -16,7 +11,6 @@ import {
   type Testdata,
   type TestdataLimits,
 } from '../../shared/contracts/testdata'
-import { loadSession } from '../sites/session'
 
 type Problem = {
   slug: string
@@ -38,7 +32,7 @@ const loading = ref(true),
   saving = ref(false),
   error = ref(''),
   saveError = ref(''),
-  dirty = ref(false),
+  uploadProgress = ref<{ done: number; total: number } | null>(null),
   activeTab = ref('details')
 const problem = ref<Problem | null>(null)
 const form = ref({
@@ -58,55 +52,6 @@ const tabs = [
   { id: 'statement', label: '题面 Markdown' },
   { id: 'testdata', label: '测试数据' },
 ]
-function markClean() {
-  dirty.value = false
-}
-watch(
-  form,
-  () => {
-    dirty.value = true
-  },
-  { deep: true, flush: 'sync' },
-)
-watch(
-  tagsText,
-  () => {
-    dirty.value = true
-  },
-  { flush: 'sync' },
-)
-watch(
-  testdata,
-  () => {
-    dirty.value = true
-  },
-  { deep: true, flush: 'sync' },
-)
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value || pending()) {
-    event.preventDefault()
-    event.returnValue = ''
-  }
-}
-onBeforeRouteLeave(() => {
-  if (
-    (dirty.value || pending()) &&
-    !window.confirm('有尚未保存的修改，确定离开吗？')
-  )
-    return false
-})
-onBeforeRouteUpdate((to, from) => {
-  if (to.path === from.path && to.params.slug === from.params.slug) return true
-  if (
-    (dirty.value || pending()) &&
-    !window.confirm('有尚未保存的修改，确定切换题目吗？')
-  )
-    return false
-  dirty.value = false
-  return true
-})
-onMounted(() => window.addEventListener('beforeunload', beforeUnload))
-onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
 async function api(path: string, init: RequestInit = {}) {
   const response = await fetch('/api' + path, {
     credentials: 'same-origin',
@@ -125,10 +70,6 @@ async function load() {
   error.value = ''
   saveError.value = ''
   try {
-    const session = await loadSession()
-    if (!session) throw Error('请先登录后再创建或编辑题目。')
-    if (!isNew.value && !session.isOwner)
-      throw Error('只有站点所有者可以编辑题目。')
     if (isNew.value) {
       problem.value = null
       form.value = {
@@ -155,7 +96,6 @@ async function load() {
       tagsText.value = (p.tags || []).join(', ')
       testdata.value = readTestdata(p.testdata ?? emptyTestdata())
     }
-    markClean()
   } catch (e) {
     if (generation === loadGeneration) error.value = (e as Error).message
   } finally {
@@ -204,8 +144,15 @@ async function save() {
             : 'testdata'
       return
     }
+    uploadProgress.value = null
+    const preparedTestdata = await prepareTestdata(
+      testdata.value,
+      (done, total) => {
+        uploadProgress.value = { done, total }
+      },
+    )
     const payload = {
-      slug: form.value.slug,
+      ...(isNew.value ? { slug: form.value.slug } : {}),
       title: form.value.title.trim(),
       statement: form.value.statement,
       kind: form.value.kind,
@@ -214,7 +161,7 @@ async function save() {
         .map((x) => x.trim())
         .filter(Boolean),
       limits: form.value.limits,
-      testdata: testdata.value,
+      testdata: preparedTestdata,
       ...(problem.value ? { revision: problem.value.revision } : {}),
     }
     const b = await api(
@@ -224,18 +171,18 @@ async function save() {
       { method: 'POST', body: JSON.stringify(payload) },
     )
     problem.value = b.problem
-    markClean()
     await router.push(
-      `/problems/${encodeURIComponent(isNew.value ? payload.slug : slug.value)}`,
+      `/problems/${encodeURIComponent(isNew.value ? form.value.slug : slug.value)}`,
     )
   } catch (e) {
     saveError.value = (e as Error).message
   } finally {
     saving.value = false
+    uploadProgress.value = null
   }
 }
 watch([slug, () => route.path], () => {
-  if (!dirty.value && (route.path.endsWith('/edit') || isNew.value)) void load()
+  if (route.path.endsWith('/edit') || isNew.value) void load()
 })
 onMounted(load)
 </script>
@@ -249,20 +196,19 @@ onMounted(load)
     <header class="heading">
       <div>
         <h1>{{ isNew ? '新建题目' : '编辑题目' }}</h1>
-        <p>
-          {{
-            isNew
-              ? '填写题面与评测数据，保存后即可发布。'
-              : '修改配置后，新提交会使用更新后的题面和测试数据。'
-          }}
-        </p>
       </div>
       <button
         class="primary"
         :disabled="saving || loading || Boolean(error)"
         @click="save"
       >
-        {{ saving ? '保存中…' : '保存题目' }}
+        {{
+          saving
+            ? uploadProgress && uploadProgress.total > 0
+              ? `上传测试数据 ${Math.floor((uploadProgress.done / uploadProgress.total) * 100)}%…`
+              : '保存中…'
+            : '保存题目'
+        }}
       </button>
     </header>
     <p v-if="loading">正在载入题目配置…</p>
@@ -281,9 +227,8 @@ onMounted(load)
           :aria-selected="activeTab === tab.id"
           @click="activeTab = tab.id"
         >
-          {{ tab.label
-          }}<span v-if="tab.id === 'statement' && dirty"> •</span></button
-        ><small v-if="dirty">有未保存的修改</small>
+          {{ tab.label }}
+        </button>
       </nav>
       <fieldset class="edit-fields" :disabled="saving" :inert="saving">
         <section v-show="activeTab === 'details'" class="panel details">
@@ -314,21 +259,7 @@ onMounted(load)
           /></label>
         </section>
         <section v-show="activeTab === 'statement'" class="statement-panel">
-          <div class="editor-column">
-            <label for="statement-source">题面内容</label
-            ><textarea
-              id="statement-source"
-              v-model="form.statement"
-              maxlength="30000"
-              rows="22"
-              placeholder="# 题目描述&#10;&#10;在这里编写题面，支持 Markdown、代码块、表格和数学公式。"
-            ></textarea
-            ><small>Markdown · 支持代码围栏、表格与 LaTeX 数学公式</small>
-          </div>
-          <div class="preview-column">
-            <h2>实时预览</h2>
-            <ProblemMarkdownView :source="form.statement" />
-          </div>
+          <ProblemMarkdownEditor v-model="form.statement" />
         </section>
         <section v-show="activeTab === 'testdata'" class="panel testdata-panel">
           <TestdataWorkspace
@@ -338,17 +269,6 @@ onMounted(load)
           />
         </section>
       </fieldset>
-      <footer class="savebar">
-        <span>{{
-          dirty ? '修改尚未保存' : isNew ? '新建草稿' : '已保存'
-        }}</span><button
-          class="primary"
-          :disabled="saving || loading || Boolean(error)"
-          @click="save"
-        >
-          {{ saving ? '保存中…' : '保存题目' }}
-        </button>
-      </footer>
     </template>
   </section>
 </template>
@@ -361,9 +281,9 @@ onMounted(load)
 }
 .problem-edit {
   width: 100%;
-  max-width: 1180px;
+  max-width: 1920px;
   margin: 0 auto;
-  padding: 20px;
+  padding: 12px 16px;
   box-sizing: border-box;
 }
 .breadcrumbs {
@@ -378,7 +298,7 @@ onMounted(load)
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 20px;
+  margin-bottom: 10px;
 }
 .heading h1 {
   margin: 0;
@@ -408,10 +328,6 @@ onMounted(load)
   border-bottom-color: var(--primary);
   font-weight: 700;
 }
-.tabs small {
-  margin-left: auto;
-  color: var(--muted);
-}
 .panel {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -432,11 +348,6 @@ onMounted(load)
 .details .wide {
   grid-column: 1/-1;
 }
-.details small,
-.editor-column small {
-  font-weight: 400;
-  color: var(--muted);
-}
 input,
 select,
 textarea {
@@ -451,62 +362,14 @@ textarea {
 }
 .statement-panel {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-  min-height: 560px;
-}
-.editor-column,
-.preview-column {
   min-width: 0;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 16px;
-}
-.editor-column textarea {
-  height: 100%;
-  min-height: 500px;
-  resize: vertical;
-  font:
-    14px/1.6 ui-monospace,
-    SFMono-Regular,
-    Consolas,
-    monospace;
-}
-.preview-column {
-  overflow: auto;
-}
-.preview-column h2 {
-  margin: 0 0 10px;
-  font-size: 1rem;
-  color: var(--muted);
-}
-.testdata-panel {
-  width: 100%;
-  box-sizing: border-box;
-}
-.savebar {
-  position: sticky;
-  bottom: 0;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 4px;
-  margin-top: 16px;
-  background: color-mix(in srgb, var(--surface) 94%, transparent);
-  border-top: 1px solid var(--border);
-  color: var(--muted);
 }
 @media (max-width: 760px) {
-  .details,
-  .statement-panel {
+  .details {
     grid-template-columns: 1fr;
   }
   .details .wide {
     grid-column: auto;
-  }
-  .editor-column textarea {
-    min-height: 340px;
   }
   .heading {
     align-items: flex-start;

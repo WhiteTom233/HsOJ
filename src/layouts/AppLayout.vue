@@ -105,7 +105,17 @@ const links = [
         >
       </nav>
     </header>
-    <main class="content"><RouterView /></main>
+    <main
+      :class="[
+        'content',
+        {
+          'content-wide':
+            route.path.endsWith('/edit') || route.path.endsWith('/new'),
+        },
+      ]"
+    >
+      <RouterView />
+    </main>
     <footer class="site-footer">
       <span class="footer-brand">HsOJ</span><span>程序设计练习与评测</span>
     </footer>
@@ -262,6 +272,10 @@ const links = [
   margin: 0 auto;
   padding: 0 24px;
 }
+.content-wide {
+  max-width: 1960px;
+  padding: 0 8px;
+}
 .site-footer {
   display: flex;
   justify-content: center;
@@ -344,6 +358,10 @@ const links = [
   }
   .content {
     padding: 0 16px;
+  }
+  .content-wide {
+    max-width: 1960px;
+    padding: 0 8px;
   }
   .site-footer {
     padding-bottom: 20px;

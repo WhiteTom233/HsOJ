@@ -3,7 +3,9 @@ import { body, digest, fail, json } from '../../core/http'
 import {
   flattenTestdata,
   readTestdata,
+  type Testdata,
 } from '../../../shared/contracts/testdata'
+import { streamJobJson } from '../problems/read-data'
 
 const LEASE_MS = 10 * 60_000
 const MAX_ATTEMPTS = 3
@@ -41,6 +43,7 @@ type Job = {
   source: string
   tests: TestCase[]
   limits: { timeMs: number; memoryMb: number }
+  testdata?: import('../../../shared/contracts/testdata').Testdata
 }
 
 const stampIso = () => new Date().toISOString()
@@ -102,10 +105,10 @@ export async function nativeHealth(db: Env['DB']): Promise<{
         `SELECT COUNT(*) AS n FROM submissions s
          JOIN problems p ON p.id=s.problem_id
          WHERE s.language='cpp-native' AND s.status='queued'
-           AND s.user_id!='__native_verify__' AND p.hidden_at IS NULL
+           AND s.user_id!='__native_verify__'
            AND (s.scope='practice' AND s.batch_id IS NULL OR
              s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
-               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))`,
+               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))`,
       )
       .first<{ n?: unknown }>(),
     db
@@ -113,10 +116,10 @@ export async function nativeHealth(db: Env['DB']): Promise<{
         `SELECT COUNT(*) AS n FROM submissions s
          JOIN problems p ON p.id=s.problem_id
          WHERE s.language='cpp-native' AND s.status='running'
-           AND s.user_id!='__native_verify__' AND p.hidden_at IS NULL
+           AND s.user_id!='__native_verify__'
            AND (s.scope='practice' AND s.batch_id IS NULL OR
              s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
-               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))`,
+               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))`,
       )
       .first<{ n?: unknown }>(),
   ])
@@ -161,10 +164,10 @@ async function claim(
       `SELECT s.id,s.user_id,s.source_key,s.cases_key,s.limits_json,s.standard,s.optimization,s.attempts
        FROM submissions s JOIN problems p ON p.id=s.problem_id
        WHERE s.language='cpp-native' AND s.status='queued' AND s.attempts<s.max_attempts AND s.cases_key IS NOT NULL
-         AND s.user_id!='__native_verify__' AND p.hidden_at IS NULL
+         AND s.user_id!='__native_verify__'
          AND (s.scope='practice' AND s.batch_id IS NULL OR
            s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
-             SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running')))
+             SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))
          AND (${profileClause}) ORDER BY s.created_at,s.id LIMIT 1`,
     )
     .bind(...binds)
@@ -188,7 +191,7 @@ async function claim(
   const leaseUntil = stamp + LEASE_MS
   const update = await db
     .prepare(
-      `UPDATE submissions SET status='running',attempts=attempts+1,lease_token=?,lease_until=?,node_id=?,updated_at=? WHERE id=? AND language='cpp-native' AND status='queued' AND attempts<max_attempts AND ((scope='practice' AND batch_id IS NULL) OR (scope='batch' AND batch_id IS NOT NULL AND EXISTS (SELECT 1 FROM batches b WHERE b.id=submissions.batch_id AND b.status IN ('queued','running'))))`,
+      `UPDATE submissions SET status='running',attempts=attempts+1,lease_token=?,lease_until=?,node_id=?,updated_at=? WHERE id=? AND language='cpp-native' AND status='queued' AND attempts<max_attempts AND ((scope='practice' AND batch_id IS NULL) OR (scope='batch' AND batch_id IS NOT NULL AND EXISTS (SELECT 1 FROM batches b WHERE b.id=submissions.batch_id AND b.status IN ('queued','running') AND b.uploading=0)))`,
     )
     .bind(leaseToken, leaseUntil, NODE_ID, stampIso(), row.id)
     .run()
@@ -219,8 +222,10 @@ async function claim(
     return null
   }
   let cases: unknown
+  let testdata: Testdata | undefined
   try {
-    cases = flattenTestdata(readTestdata(await casesObj.json()))
+    testdata = readTestdata(await casesObj.json())
+    cases = flattenTestdata(testdata)
   } catch {
     cases = null
   }
@@ -314,6 +319,9 @@ async function claim(
     source: await sourceObj.text(),
     tests,
     limits: { timeMs, memoryMb },
+    ...(testdata?.files.some((file) => file.chunks?.length)
+      ? { testdata }
+      : {}),
   }
 }
 
@@ -457,7 +465,33 @@ export async function handleJudge(
         ),
       )
       await touchNode(env.DB, tokenHash)
-      return json({ job: await claim(env.DB, env.BUCKET, acceptedProfiles) })
+      const job = await claim(env.DB, env.BUCKET, acceptedProfiles)
+      if (job?.testdata) {
+        const iterator = streamJobJson(
+          env,
+          job as unknown as Record<string, unknown>,
+          job.testdata,
+        )
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              const next = await iterator.next()
+              if (next.done) controller.close()
+              else controller.enqueue(new TextEncoder().encode(next.value))
+            },
+            async cancel() {
+              await iterator.return?.(undefined)
+            },
+          }),
+          {
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            },
+          },
+        )
+      }
+      return json({ job })
     }
     if (route[1] === 'heartbeat') {
       const hasLease = input.id !== undefined || input.leaseToken !== undefined

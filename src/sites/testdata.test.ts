@@ -47,6 +47,14 @@ describe('testdata file utilities', () => {
       'x/10.in',
     ])
   })
+  it('retains large direct input files as Blob and enforces aggregate cap', async () => {
+    const large = new File([new Uint8Array(65 * 1024)], 'large.in')
+    const imported = await readImportFiles([large])
+    expect(imported[0].content).toBe('')
+    expect(imported[0].localBlob?.size).toBe(large.size)
+    const tooLarge = { name: 'huge.in', size: 1024 ** 3 + 1 } as File
+    await expect(readImportFiles([tooLarge])).rejects.toThrow(/1 GiB/)
+  })
   it('imports a generated ZIP through arrayBuffer', async () => {
     const zip = new JSZip()
     zip.file('folder/1.in', 'input')
