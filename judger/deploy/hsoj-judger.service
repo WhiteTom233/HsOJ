@@ -1,0 +1,27 @@
+[Unit]
+Description=HsOJ Native Judge Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hsoj-judger
+Group=hsoj-judger
+EnvironmentFile=/etc/hsoj-judger.env
+ExecStart=/usr/local/bin/hsoj-judger
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ReadWritePaths=/var/lib/hsoj-judger
+Delegate=cpu memory pids
+TasksMax=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

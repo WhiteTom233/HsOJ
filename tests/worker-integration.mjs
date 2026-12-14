@@ -52,6 +52,7 @@ const nodeToken = 'integration-native-node-token'
 const sha256 = async (value) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))].map((x) => x.toString(16).padStart(2, '0')).join('')
 const nativeCall = (route, body) => call(`/api/native/${route}`, { method: 'POST', body, headers: { 'X-HsOJ-Node': nodeToken } })
 const pollBody = { protocolVersion: 1, capabilities: { profiles: [{ compiler: 'g++', standard: 'c++17', optimization: '-O2' }, { compiler: 'g++', standard: 'c++23', optimization: '-O2' }] } }
+const assetPollBody = { ...pollBody, capabilities: { ...pollBody.capabilities, features: ['testdata-assets-v1', 'case-limits-v1', 'memory-usage-v1'] } }
 const makeTestdata = (input = 'x\n', output = 'private-answer-token') => ({
   files: [{ path: 'cases/1.in', content: input }, { path: 'cases/1.out', content: output }],
   groups: [{ id: 'g1', name: 'Basic cases', score: 100, mode: 'sum', dependsOn: [], cases: [{ input: 'cases/1.in', output: 'cases/1.out' }] }],
@@ -581,6 +582,113 @@ test('large chunk-backed testdata exceeds 8 MiB, validates actual chunk bytes, a
   assert.equal(removed.response.status, 200, JSON.stringify(removed.data))
   assert.equal(env.BUCKET.objects.has(partKey), false)
   assert.equal(db.prepare('SELECT 1 FROM testdata_parts WHERE id=?').get(id), undefined)
+})
+
+test('native asset protocol leases test chunks and recomputes group scores on the server', async () => {
+  const user = 'asset-worker-author'
+  const chunkData = Buffer.from('1 2\n')
+  const uploaded = await call('/api/problem-data', { method: 'POST', user, body: { data: chunkData.toString('base64') } })
+  assert.equal(uploaded.response.status, 201, JSON.stringify(uploaded.data))
+  const chunkId = uploaded.data.id
+  const created = await call('/api/problems', { method: 'POST', user, body: problemBody('asset-worker-problem') })
+  assert.equal(created.response.status, 201, JSON.stringify(created.data))
+  const testdata = {
+    files: [
+      { path: 'cases/1.in', content: '', chunks: [{ id: chunkId, bytes: chunkData.byteLength }] },
+      { path: 'cases/1.out', content: '3\n' },
+      { path: 'cases/2.in', content: '4 5\n' },
+      { path: 'cases/2.out', content: '9\n' },
+    ],
+    groups: [{
+      id: 'partial', name: 'Partial score', score: 100, mode: 'sum',
+      timeMs: 300, memoryMb: 64, dependsOn: [],
+      cases: [
+        { input: 'cases/1.in', output: 'cases/1.out', timeMs: 120, memoryMb: 48 },
+        { input: 'cases/2.in', output: 'cases/2.out' },
+      ],
+    }],
+    subtasks: false,
+  }
+  const saved = await call('/api/problems/asset-worker-problem/edit', {
+    method: 'POST', user,
+    body: { ...editProblemBody(), revision: 1, testdata },
+  })
+  assert.equal(saved.response.status, 200, JSON.stringify(saved.data))
+  const submitted = await call('/api/submissions', {
+    method: 'POST', user: 'asset-worker-runner',
+    body: { problem: 'asset-worker-problem', language: 'cpp-native', source: '#include <iostream>\nint main(){int a,b;std::cin>>a>>b;std::cout<<a+b<<"\n";}' },
+  })
+  assert.equal(submitted.response.status, 201, JSON.stringify(submitted.data))
+  const submissionId = submitted.data.submission.id
+  db.prepare('UPDATE submissions SET created_at=? WHERE id=?').run('1999-01-01T00:00:00.000Z', submissionId)
+
+  let claimed
+  for (let attempt = 0; attempt < 50; attempt++) {
+    claimed = await nativeCall('poll', assetPollBody)
+    assert.equal(claimed.response.status, 200)
+    if (claimed.data.job?.id === submissionId) break
+    if (claimed.data.job) {
+      const count = claimed.data.job.testdata?.groups.reduce((sum, group) => sum + group.cases.length, 0) ?? claimed.data.job.tests?.length ?? 0
+      await nativeCall('finish', {
+        id: claimed.data.job.id,
+        leaseToken: claimed.data.job.leaseToken,
+        result: { verdict: 'AC', score: 100, cases: Array.from({ length: count }, () => ({ verdict: 'AC', timeMs: 1 })) },
+      })
+    }
+  }
+  const job = claimed.data.job
+  assert.ok(job)
+  assert.equal(job.id, submissionId)
+  assert.equal(job.tests, undefined)
+  assert.equal(job.testdata.files[0].chunks[0].id, chunkId)
+  assert.equal(job.testdata.groups[0].timeMs, 300)
+  assert.equal(job.testdata.groups[0].memoryMb, 64)
+  assert.equal(job.testdata.groups[0].cases[0].timeMs, 120)
+  assert.equal(job.testdata.groups[0].cases[0].memoryMb, 48)
+
+  const headers = {
+    'X-HsOJ-Node': nodeToken,
+    'X-HsOJ-Job': job.id,
+    'X-HsOJ-Lease-Token': job.leaseToken,
+  }
+  const chunkResponse = await worker.fetch(request('/api/native/chunks/' + chunkId, { headers }), env)
+  assert.equal(chunkResponse.status, 200)
+  assert.deepEqual(new Uint8Array(await chunkResponse.arrayBuffer()), chunkData)
+  assert.match(chunkResponse.headers.get('x-hsoj-sha256') || '', /^[a-f0-9]{64}$/)
+  const wrongLease = await worker.fetch(request('/api/native/chunks/' + chunkId, {
+    headers: { ...headers, 'X-HsOJ-Lease-Token': 'not-the-lease' },
+  }), env)
+  assert.equal(wrongLease.status, 409)
+
+  const incomplete = await nativeCall('finish', {
+    id: job.id,
+    leaseToken: job.leaseToken,
+    result: { verdict: 'AC', score: 100, cases: [{ verdict: 'AC', timeMs: 1 }] },
+  })
+  assert.equal(incomplete.response.status, 400)
+
+  const finished = await nativeCall('finish', {
+    id: job.id,
+    leaseToken: job.leaseToken,
+    result: {
+      verdict: 'WA', score: 0,
+      cases: [
+        { verdict: 'AC', timeMs: 1, memoryKb: 1024 },
+        { verdict: 'WA', timeMs: 2, memoryKb: 2048 },
+      ],
+    },
+  })
+  assert.equal(finished.response.status, 200, JSON.stringify(finished.data))
+  const stored = db.prepare('SELECT verdict,score,result_json FROM submissions WHERE id=?').get(submissionId)
+  assert.equal(stored.verdict, 'WA')
+  assert.equal(stored.score, 50)
+  const result = JSON.parse(stored.result_json)
+  assert.equal(result.score, 50)
+  assert.equal(result.verdict, 'WA')
+  assert.equal(result.cases[0].memoryKb, 1024)
+  assert.equal(result.cases[1].memoryKb, 2048)
+  const detail = await call('/api/submissions/' + submissionId, { user: 'asset-worker-runner' })
+  assert.equal(detail.data.submission.result.cases[0].memoryKb, 1024)
 })
 
 test('native claim expands large chunk-backed cases into plain JSON tests', async () => {

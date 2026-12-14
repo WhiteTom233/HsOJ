@@ -109,6 +109,7 @@ function verdict(s: Submission) {
         RE: '运行错误',
         TLE: '超时',
         MLE: '内存超限',
+        OLE: '输出超限',
         JE: '评测异常',
         accepted: '通过',
         wrong_answer: '答案错误',

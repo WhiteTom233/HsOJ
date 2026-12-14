@@ -26,6 +26,9 @@ const safeResult = (text: unknown) => {
             ...(Number.isFinite(Number(item?.timeMs))
               ? { timeMs: Number(item.timeMs) }
               : {}),
+            ...(Number.isFinite(Number(item?.memoryKb))
+              ? { memoryKb: Number(item.memoryKb) }
+              : {}),
           }))
         : [],
     }

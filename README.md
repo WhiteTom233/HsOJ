@@ -14,7 +14,7 @@ HsOJ 是一个由 Vue 前端与 Cloudflare Worker API 组成的在线练习站�
 
 ## 评测状态
 
-C++ 原生评测节点目前未连接。因此 C++ 提交会进入队列，但不会产生评测分数。仅输出题可用，提交答案后由站点记录并返回结果。
+C++ 原生评测由独立 Linux Go Worker 执行。Worker 通过受认证的 HTTPS 租约协议领取任务；仅输出题仍由站点服务端直接评测。Worker 部署前，C++ 提交会保留在队列中。
 
 ## 本地运行
 
@@ -37,3 +37,19 @@ npm run typecheck:server
 npm test
 npm run test:frontend
 ```
+
+## Native C++ Judger
+
+A standalone Bubblewrap + cgroup v2 Go worker lives in `judger/`. It supports the site's C++11/14/17/20/23 profiles with `-O0` and `-O2`, per-case and group limits, grouped/subtask scoring (recomputed by the server), chunk-backed test data, and a persistent 4 GiB SHA-256/LRU cache.
+
+The worker has no PostgreSQL, MinIO, or Redis dependency. It communicates with the existing Cloudflare Worker API and downloads chunk data only while holding an active submission lease. Output-only problems remain server-judged.
+
+See [judger/README.md](judger/README.md) for Linux requirements, Bubblewrap/cgroup v2 setup, the systemd service, and configuration. Go unit tests can be run with:
+
+```sh
+cd judger
+go test ./...
+go vet ./...
+```
+
+The judge must run on a dedicated Linux host; Cloudflare Workers/Sites cannot execute untrusted native binaries.

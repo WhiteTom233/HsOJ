@@ -1,0 +1,24 @@
+name: Native Judger CI
+on:
+  push:
+    paths:
+      - 'judger/**'
+      - '.github/workflows/judger.yml'
+  pull_request:
+    paths:
+      - 'judger/**'
+      - '.github/workflows/judger.yml'
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+      - name: Test
+        working-directory: judger
+        run: go test ./...
+      - name: Vet
+        working-directory: judger
+        run: go vet ./...

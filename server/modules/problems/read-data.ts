@@ -63,20 +63,58 @@ export async function* streamJobJson(
   const { tests: _tests, testdata: _doc, ...metadata } = job
   yield '{"job":' + JSON.stringify(metadata).slice(0, -1) + ',"tests":['
   const files = new Map(doc.files.map((file) => [file.path, file]))
-  const tests = doc.groups.flatMap((group) => group.cases)
-  for (let i = 0; i < tests.length; i++) {
-    const test = tests[i],
-      input = files.get(test.input),
-      expected = files.get(test.output)
-    if (!input || !expected) throw new Error('testdata_file_missing')
-    if (i) yield ','
-    yield '{"input":'
-    yield* fileJson(env, input)
-    yield ',"expected":'
-    yield* fileJson(env, expected)
-    yield '}'
+  let index = 0
+  for (const group of doc.groups) {
+    for (const test of group.cases) {
+      const input = files.get(test.input)
+      const expected = files.get(test.output)
+      if (!input || !expected) throw new Error('testdata_file_missing')
+      if (index++) yield ','
+      yield '{"input":'
+      yield* fileJson(env, input)
+      yield ',"expected":'
+      yield* fileJson(env, expected)
+      const timeMs = test.timeMs ?? group.timeMs
+      const memoryMb = test.memoryMb ?? group.memoryMb
+      if (timeMs !== undefined) yield ',"timeMs":' + String(timeMs)
+      if (memoryMb !== undefined) yield ',"memoryMb":' + String(memoryMb)
+      yield '}'
+    }
   }
   yield ']}}'
+}
+
+export async function* streamJobManifest(
+  job: Record<string, unknown>,
+  doc: Testdata,
+): AsyncGenerator<string> {
+  const { tests: _tests, testdata: _doc, ...metadata } = job
+  yield '{"job":' + JSON.stringify(metadata).slice(0, -1) + ',"testdata":{"files":['
+  for (let i = 0; i < doc.files.length; i++) {
+    const { content, ...fileMetadata } = doc.files[i]
+    if (i) yield ','
+    yield JSON.stringify(fileMetadata).slice(0, -1) + ',"content":'
+    yield* jsonString(content)
+    yield '}'
+  }
+  yield '],"groups":' + JSON.stringify(doc.groups) + ',"subtasks":' + JSON.stringify(doc.subtasks)
+  if (doc.folders) yield ',"folders":' + JSON.stringify(doc.folders)
+  yield '}}}'
+}
+
+async function* jsonString(value: string): AsyncGenerator<string> {
+  yield '"'
+  let offset = 0
+  while (offset < value.length) {
+    let end = Math.min(value.length, offset + 16384)
+    if (end < value.length) {
+      const last = value.charCodeAt(end - 1)
+      if (last >= 0xd800 && last <= 0xdbff) end--
+    }
+    yield JSON.stringify(value.slice(offset, end)).slice(1, -1)
+    offset = end
+  }
+  yield '"'
 }
 
 async function* fileJson(
@@ -90,7 +128,7 @@ async function* fileJson(
   const decoder = new TextDecoder('utf-8', { fatal: true })
   yield '"'
   for (const chunk of file.chunks) {
-    const obj = await env.BUCKET.get(`testdata-parts/${chunk.id}`)
+    const obj = await env.BUCKET.get('testdata-parts/' + chunk.id)
     if (!obj) throw new Error('testdata_chunk_missing')
     const bytes = new Uint8Array(await obj.arrayBuffer())
     if (bytes.byteLength !== chunk.bytes)

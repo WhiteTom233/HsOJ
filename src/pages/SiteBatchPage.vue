@@ -120,6 +120,14 @@ const statusLabel: Record<string, string> = {
   failed: '失败',
   stopped: '已停止',
   cancelled: '已停止',
+  AC: '通过',
+  WA: '答案错误',
+  CE: '编译错误',
+  RE: '运行错误',
+  TLE: '超时',
+  MLE: '内存超限',
+  OLE: '输出超限',
+  JE: '评测异常',
 }
 let timer: ReturnType<typeof setInterval> | undefined
 let pollLock = false

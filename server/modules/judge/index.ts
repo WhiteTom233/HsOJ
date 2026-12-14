@@ -1,11 +1,7 @@
 import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
-import {
-  flattenTestdata,
-  readTestdata,
-  type Testdata,
-} from '../../../shared/contracts/testdata'
-import { streamJobJson } from '../problems/read-data'
+import { readTestdata, scoreTestdata, type Testdata } from '../../../shared/contracts/testdata'
+import { streamJobJson, streamJobManifest } from '../problems/read-data'
 
 const LEASE_MS = 10 * 60_000
 const MAX_ATTEMPTS = 3
@@ -25,14 +21,14 @@ const supportedProfiles: CompilerProfile[] = [11, 14, 17, 20, 23].flatMap(
 )
 const VERDICTS = new Set(['AC', 'WA', 'CE', 'RE', 'TLE', 'MLE', 'OLE', 'JE'])
 type Verdict = 'AC' | 'WA' | 'CE' | 'RE' | 'TLE' | 'MLE' | 'OLE' | 'JE'
-type CaseResult = { verdict: Verdict; timeMs?: number }
+type CaseResult = { verdict: Verdict; timeMs?: number; memoryKb?: number }
 type JudgeResult = {
   verdict: Verdict
   score: number
   cases: CaseResult[]
   message?: string
 }
-type TestCase = { input: string; expected: string }
+type TestCase = { input: string; expected: string; timeMs?: number; memoryMb?: number }
 type Job = {
   protocolVersion: 1
   id: string
@@ -41,7 +37,7 @@ type Job = {
   leaseUntil: number
   profile: CompilerProfile
   source: string
-  tests: TestCase[]
+  tests?: TestCase[]
   limits: { timeMs: number; memoryMb: number }
   testdata?: import('../../../shared/contracts/testdata').Testdata
 }
@@ -148,6 +144,7 @@ async function claim(
   db: Env['DB'],
   bucket: Env['BUCKET'],
   profiles: CompilerProfile[],
+  assetMode = false,
 ): Promise<Job | null> {
   const stamp = Date.now()
   await expireLeases(db, stamp)
@@ -221,26 +218,20 @@ async function claim(
       .run()
     return null
   }
-  let cases: unknown
-  let testdata: Testdata | undefined
+  let testdata: Testdata
   try {
     testdata = readTestdata(await casesObj.json())
-    cases = flattenTestdata(testdata)
   } catch {
-    cases = null
+    testdata = null as unknown as Testdata
   }
-  if (!Array.isArray(cases) || !cases.length || cases.length > 500) {
+  const caseCount = testdata?.groups.reduce((sum, group) => sum + group.cases.length, 0) || 0
+  if (!testdata || caseCount < 1 || caseCount > 500) {
     await db
       .prepare(
         "UPDATE submissions SET status='finished',verdict='JE',score=0,result_json=?,updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL WHERE id=? AND status='running' AND lease_token=?",
       )
       .bind(
-        encode({
-          verdict: 'JE',
-          score: 0,
-          cases: [],
-          message: 'Problem test data is invalid',
-        }),
+        encode({ verdict: 'JE', score: 0, cases: [], message: 'Problem test data is invalid' }),
         stampIso(),
         row.id,
         leaseToken,
@@ -249,49 +240,34 @@ async function claim(
     return null
   }
   const tests: TestCase[] = []
-  for (const item of cases) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      await db
-        .prepare(
-          "UPDATE submissions SET status='finished',verdict='JE',score=0,result_json=?,updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL WHERE id=? AND status='running' AND lease_token=?",
-        )
-        .bind(
-          encode({
-            verdict: 'JE',
-            score: 0,
-            cases: [],
-            message: 'Problem test data is invalid',
-          }),
-          stampIso(),
-          row.id,
-          leaseToken,
-        )
-        .run()
-      return null
+  if (!assetMode) {
+    const files = new Map(testdata.files.map((file) => [file.path, file.content]))
+    for (const group of testdata.groups) {
+      for (const test of group.cases) {
+        const input = files.get(test.input)
+        const expected = files.get(test.output)
+        if (typeof input !== 'string' || typeof expected !== 'string') {
+          await db
+            .prepare(
+              "UPDATE submissions SET status='finished',verdict='JE',score=0,result_json=?,updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL WHERE id=? AND status='running' AND lease_token=?",
+            )
+            .bind(
+              encode({ verdict: 'JE', score: 0, cases: [], message: 'Problem test data is invalid' }),
+              stampIso(),
+              row.id,
+              leaseToken,
+            )
+            .run()
+          return null
+        }
+        tests.push({
+          input,
+          expected,
+          timeMs: test.timeMs ?? group.timeMs,
+          memoryMb: test.memoryMb ?? group.memoryMb,
+        })
+      }
     }
-    const test = item as Record<string, unknown>
-    const input = test.input
-    const expected = test.expected ?? test.output
-    if (typeof input !== 'string' || typeof expected !== 'string') {
-      await db
-        .prepare(
-          "UPDATE submissions SET status='finished',verdict='JE',score=0,result_json=?,updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL WHERE id=? AND status='running' AND lease_token=?",
-        )
-        .bind(
-          encode({
-            verdict: 'JE',
-            score: 0,
-            cases: [],
-            message: 'Problem test data is invalid',
-          }),
-          stampIso(),
-          row.id,
-          leaseToken,
-        )
-        .run()
-      return null
-    }
-    tests.push({ input, expected })
   }
   let limits: Record<string, unknown> = {}
   try {
@@ -317,9 +293,9 @@ async function claim(
     leaseUntil,
     profile,
     source: await sourceObj.text(),
-    tests,
+    ...(assetMode ? {} : { tests }),
     limits: { timeMs, memoryMb },
-    ...(testdata?.files.some((file) => file.chunks?.length)
+    ...(assetMode || testdata.files.some((file) => file.chunks?.length)
       ? { testdata }
       : {}),
   }
@@ -350,6 +326,9 @@ function cleanResult(value: unknown): JudgeResult | null {
       ...(Number.isFinite(time)
         ? { timeMs: Math.max(0, Math.min(3_600_000, time)) }
         : {}),
+      ...(Number.isFinite(Number(one.memoryKb))
+        ? { memoryKb: Math.max(0, Math.min(2_147_483_647, Number(one.memoryKb))) }
+        : {}),
     })
   }
   return {
@@ -363,21 +342,49 @@ function cleanResult(value: unknown): JudgeResult | null {
 }
 
 async function finish(
-  db: Env['DB'],
+  env: Env,
   id: string,
   leaseToken: string,
   clean: JudgeResult,
-): Promise<'ok' | 'lost'> {
+): Promise<'ok' | 'lost' | 'invalid'> {
+  const row = await env.DB.prepare(
+    "SELECT cases_key FROM submissions WHERE id=? AND language='cpp-native'",
+  )
+    .bind(id)
+    .first<{ cases_key?: string | null }>()
+  if (!row?.cases_key) return 'invalid'
+  const casesObject = await env.BUCKET.get(row.cases_key)
+  if (!casesObject) return 'invalid'
+  let testdata: Testdata
+  try {
+    testdata = readTestdata(await casesObject.json())
+  } catch {
+    return 'invalid'
+  }
+  let authoritative: JudgeResult
+  if (clean.verdict === 'CE' || clean.verdict === 'JE') {
+    authoritative = { ...clean, score: 0 }
+  } else {
+    const expectedCases = testdata.groups.reduce((sum, group) => sum + group.cases.length, 0)
+    if (clean.cases.length !== expectedCases) return 'invalid'
+    const scoring = scoreTestdata(testdata, clean.cases.map((item) => item.verdict === 'AC'))
+    const firstFailure = clean.cases.find((item) => item.verdict !== 'AC')
+    authoritative = {
+      ...clean,
+      score: scoring.score,
+      verdict: firstFailure?.verdict ?? 'AC',
+    }
+  }
   const stamp = Date.now()
-  const finishMarker = `finish:${await digest(leaseToken)}`
-  const updated = await db
+  const finishMarker = 'finish:' + await digest(leaseToken)
+  const updated = await env.DB
     .prepare(
       "UPDATE submissions SET status='finished',verdict=?,score=?,result_json=?,updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL,last_error=? WHERE id=? AND language='cpp-native' AND status='running' AND node_id=? AND lease_token=? AND lease_until>=?",
     )
     .bind(
-      clean.verdict,
-      clean.score,
-      encode(clean),
+      authoritative.verdict,
+      authoritative.score,
+      encode(authoritative),
       stampIso(),
       finishMarker,
       id,
@@ -387,8 +394,7 @@ async function finish(
     )
     .run()
   if (updated.meta?.changes) return 'ok'
-  // A replay of the same accepted finish is harmless; a changed payload is fenced.
-  const prior = await db
+  const prior = await env.DB
     .prepare(
       "SELECT status,result_json,last_error FROM submissions WHERE id=? AND language='cpp-native'",
     )
@@ -400,11 +406,67 @@ async function finish(
     }>()
   if (
     prior?.status === 'finished' &&
-    prior.result_json === encode(clean) &&
+    prior.result_json === encode(authoritative) &&
     prior.last_error === finishMarker
   )
     return 'ok'
   return 'lost'
+}
+
+async function nativeChunk(
+  req: Request,
+  env: Env,
+  chunkId: string,
+): Promise<Response> {
+  const jobId = req.headers.get('X-HsOJ-Job') || ''
+  const leaseToken = req.headers.get('X-HsOJ-Lease-Token') || ''
+  if (!jobId || !leaseToken)
+    return fail(400, 'invalid_lease', 'Job id and lease token are required')
+  const node = await env.DB.prepare('SELECT revoked_at FROM nodes WHERE id=?')
+    .bind(NODE_ID)
+    .first<{ revoked_at?: unknown }>()
+  if (node?.revoked_at)
+    return fail(403, 'node_revoked', 'Native worker node has been revoked')
+  const row = await env.DB.prepare(
+    "SELECT cases_key FROM submissions WHERE id=? AND language='cpp-native' AND status='running' AND node_id=? AND lease_token=? AND lease_until>=?",
+  )
+    .bind(jobId, NODE_ID, leaseToken, Date.now())
+    .first<{ cases_key?: string | null }>()
+  if (!row?.cases_key)
+    return fail(409, 'lease_lost', 'Lease expired or was replaced')
+  const manifest = await env.BUCKET.get(row.cases_key)
+  if (!manifest)
+    return fail(404, 'testdata_missing', 'Test data is unavailable')
+  let declaredBytes = 0
+  try {
+    const doc = readTestdata(await manifest.json())
+    const reference = doc.files
+      .flatMap((file) => file.chunks || [])
+      .find((chunk) => chunk.id === chunkId)
+    if (!reference)
+      return fail(404, 'chunk_not_found', 'Chunk is not part of this submission')
+    declaredBytes = reference.bytes
+  } catch {
+    return fail(500, 'testdata_invalid', 'Test data manifest is invalid')
+  }
+  const object = await env.BUCKET.get('testdata-parts/' + chunkId)
+  if (!object)
+    return fail(404, 'chunk_missing', 'Test data chunk is unavailable')
+  const bytes = await object.arrayBuffer()
+  if (bytes.byteLength !== declaredBytes)
+    return fail(502, 'chunk_size_mismatch', 'Test data chunk size is invalid')
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  const sha256 = [...new Uint8Array(hash)]
+    .map((value) => value.toString(16).padStart(2, '0'))
+    .join('')
+  return new Response(bytes, {
+    headers: {
+      'content-type': 'application/octet-stream',
+      'content-length': String(bytes.byteLength),
+      'x-hsoj-sha256': sha256,
+      'cache-control': 'no-store',
+    },
+  })
 }
 
 /** Routes the authenticated native worker protocol. */
@@ -413,8 +475,19 @@ export async function handleJudge(
   env: Env,
   path: string,
 ): Promise<Response> {
+  const chunkRoute = path.match(/^\/api\/native\/chunks\/([0-9a-f-]{36})$/i)
   const route = path.match(/^\/api\/native\/(heartbeat|poll|finish)$/)
-  if (!route) return fail(404, 'not_found', 'Not found')
+  if (!route && !chunkRoute) return fail(404, 'not_found', 'Not found')
+  if (chunkRoute) {
+    if (req.method !== 'GET') return fail(405, 'method_not_allowed', 'GET required')
+    if (!(await authorized(req, env)))
+      return fail(401, 'native_auth_required', 'Valid native worker token required')
+    try {
+      return await nativeChunk(req, env, chunkRoute[1])
+    } catch {
+      return fail(503, 'judge_unavailable', 'Test-data chunk is temporarily unavailable')
+    }
+  }
   if (req.method !== 'POST')
     return fail(405, 'method_not_allowed', 'POST required')
   if (!(await authorized(req, env)))
@@ -444,6 +517,11 @@ export async function handleJudge(
         caps && typeof caps === 'object' && !Array.isArray(caps)
           ? (caps as Record<string, unknown>).profiles
           : null
+      const features =
+        caps && typeof caps === 'object' && !Array.isArray(caps)
+          ? (caps as Record<string, unknown>).features
+          : null
+      const assetMode = Array.isArray(features) && features.includes('testdata-assets-v1')
       if (
         input.protocolVersion !== 1 ||
         !Array.isArray(profiles) ||
@@ -465,13 +543,11 @@ export async function handleJudge(
         ),
       )
       await touchNode(env.DB, tokenHash)
-      const job = await claim(env.DB, env.BUCKET, acceptedProfiles)
+      const job = await claim(env.DB, env.BUCKET, acceptedProfiles, assetMode)
       if (job?.testdata) {
-        const iterator = streamJobJson(
-          env,
-          job as unknown as Record<string, unknown>,
-          job.testdata,
-        )
+        const iterator = assetMode
+          ? streamJobManifest(job as unknown as Record<string, unknown>, job.testdata)
+          : streamJobJson(env, job as unknown as Record<string, unknown>, job.testdata)
         return new Response(
           new ReadableStream<Uint8Array>({
             async pull(controller) {
@@ -532,7 +608,10 @@ export async function handleJudge(
     const result = cleanResult(input.result)
     if (!result) return fail(400, 'invalid_result', 'Result is invalid')
     await touchNode(env.DB, tokenHash)
-    return (await finish(env.DB, input.id, input.leaseToken, result)) === 'ok'
+    const finished = await finish(env, input.id, input.leaseToken, result)
+    if (finished === 'invalid')
+      return fail(400, 'invalid_result', 'Case results do not match the current test data')
+    return finished === 'ok'
       ? json({ ok: true })
       : fail(409, 'lease_lost', 'Lease expired or was replaced')
   } catch {
