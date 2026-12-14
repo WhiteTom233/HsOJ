@@ -488,6 +488,7 @@ export async function handleJudge(
       return fail(503, 'judge_unavailable', 'Test-data chunk is temporarily unavailable')
     }
   }
+  if (!route) return fail(404, 'not_found', 'Not found')
   if (req.method !== 'POST')
     return fail(405, 'method_not_allowed', 'POST required')
   if (!(await authorized(req, env)))

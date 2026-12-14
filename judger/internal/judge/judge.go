@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/WhiteTom233/HsOJ/judger/internal/cache"
 	"github.com/WhiteTom233/HsOJ/judger/internal/client"
