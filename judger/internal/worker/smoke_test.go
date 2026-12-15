@@ -43,13 +43,19 @@ func TestNativeSmoke(t *testing.T) {
 	digest := sha256.Sum256(chunk)
 	var mu sync.Mutex
 	next, fetches := 0, 0
-	finishes := make(chan smokeFinish, 3)
+	finishes := make(chan smokeFinish, 4)
 	jobs := []map[string]any{
 		smokeJob("smoke-ac", `#include <cstdio>
 int main(){int a,b;if(scanf("%d%d",&a,&b)!=2)return 1;printf("%d\n",a+b);}`, true),
 		smokeJob("smoke-wa", `#include <cstdio>
 int main(){puts("0");}`, true),
 		smokeJob("smoke-ce", `int main( {`, false),
+		func() map[string]any {
+			job := smokeJob("smoke-file", `#include <cstdio>
+int main(){if(!freopen("plus.in","r",stdin)||!freopen("plus.out","w",stdout))return 2;int a,b;if(scanf("%d%d",&a,&b)!=2)return 1;printf("%d\n",a+b);}`, true)
+			job["fileIO"] = map[string]string{"input": "plus.in", "output": "plus.out"}
+			return job
+		}(),
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-HsOJ-Node") != nodeToken {
@@ -58,6 +64,22 @@ int main(){puts("0");}`, true),
 		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/native/poll":
+			var poll struct {
+				Capabilities struct {
+					Features []string `json:"features"`
+				} `json:"capabilities"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&poll)
+			found := false
+			for _, feature := range poll.Capabilities.Features {
+				if feature == "file-io-v1" {
+					found = true
+				}
+			}
+			if !found {
+				http.Error(w, "missing file-io-v1 capability", http.StatusBadRequest)
+				return
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if next == len(jobs) {
@@ -123,7 +145,7 @@ int main(){puts("0");}`, true),
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	want := map[string]string{"smoke-ac": "AC", "smoke-wa": "WA", "smoke-ce": "CE"}
+	want := map[string]string{"smoke-ac": "AC", "smoke-wa": "WA", "smoke-ce": "CE", "smoke-file": "AC"}
 	seen := make(map[string]bool)
 	for len(seen) < len(want) {
 		select {

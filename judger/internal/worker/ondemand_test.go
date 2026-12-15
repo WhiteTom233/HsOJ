@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/WhiteTom233/HsOJ/judger/internal/client"
+	"github.com/WhiteTom233/HsOJ/judger/internal/judge"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -126,5 +127,30 @@ func TestDrainErrorWaitsForActive(t *testing.T) {
 	})
 	if !errors.Is(err, boom) || count != 1 {
 		t.Fatalf("count=%d err=%v", count, err)
+	}
+}
+
+func TestProcessOneSupersededFinish(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/native/poll":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"job":{"protocolVersion":1,"id":"stale","leaseToken":"lease","attempt":1,"leaseUntil":9999999999999,"profile":{"compiler":"g++","standard":"c++17","optimization":"-O0"},"source":"int main(){}","limits":{"timeMs":1000,"memoryMb":64},"fileIO":{"input":"../bad","output":"plus.out"},"testdata":{"files":[],"groups":[{"id":"g","name":"g","score":100,"mode":"sum","cases":[]}]}}}`))
+		case "/api/native/finish":
+			calls++
+			w.WriteHeader(http.StatusConflict)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c, err := client.New(srv.URL, "token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&Worker{Client: c, Engine: &judge.Engine{}}).ProcessOne(context.Background())
+	if err != nil || got || calls != 1 {
+		t.Fatalf("got=%v finishCalls=%d err=%v", got, calls, err)
 	}
 }

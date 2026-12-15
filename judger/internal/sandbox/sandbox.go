@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/WhiteTom233/HsOJ/judger/internal/protocol"
 )
 
 type Config struct {
@@ -33,6 +35,7 @@ type RunLimits struct {
 	OutputCap         int64
 	Stdin             io.Reader
 	ReadOnlyWorkspace bool
+	FileIO            *FileIO
 }
 
 type RunResult struct {
@@ -48,6 +51,7 @@ type RunResult struct {
 	InfrastructureError bool
 	Stdout              []byte
 	Stderr              []byte
+	OutputFile          *os.File
 }
 
 type launchSpec struct {
@@ -55,6 +59,9 @@ type launchSpec struct {
 	CgroupPath        string   `json:"cgroupPath"`
 	Workspace         string   `json:"workspace"`
 	ReadOnlyWorkspace bool     `json:"readOnlyWorkspace"`
+	FileIO            *FileIO  `json:"fileIO,omitempty"`
+	OutputLimitBytes  int64    `json:"outputLimitBytes,omitempty"`
+	OutputPath        string   `json:"outputPath,omitempty"`
 	Args              []string `json:"args"`
 }
 
@@ -142,6 +149,25 @@ func (r *Runner) Check() error {
 }
 
 func (r *Runner) Run(ctx context.Context, workspace string, args []string, limits RunLimits) RunResult {
+	if limits.FileIO != nil {
+		if !limits.ReadOnlyWorkspace || len(args) != 1 || args[0] != "/build/main" {
+			return RunResult{ExitCode: -1, Stderr: []byte("file IO requires read-only /build/main execution"), InfrastructureError: true}
+		}
+		if !(protocol.FileIO{Input: limits.FileIO.InputName, Output: limits.FileIO.OutputName}).Valid() {
+			return RunResult{ExitCode: -1, Stderr: []byte("invalid file IO names"), InfrastructureError: true}
+		}
+		input, err := filepath.Abs(limits.FileIO.InputPath)
+		if err != nil {
+			return RunResult{ExitCode: -1, Stderr: []byte(err.Error()), InfrastructureError: true}
+		}
+		st, err := os.Lstat(input)
+		if err != nil || !st.Mode().IsRegular() {
+			return RunResult{ExitCode: -1, Stderr: []byte("invalid file IO input"), InfrastructureError: true}
+		}
+		copy := *limits.FileIO
+		copy.InputPath = input
+		limits.FileIO = &copy
+	}
 	if r.config.NativeGuard != "" {
 		return r.runNative(ctx, workspace, args, limits)
 	}
@@ -159,6 +185,25 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	if err != nil {
 		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
+	var outputFile *os.File
+	outputPath := ""
+	if limits.FileIO != nil {
+		outputFile, err = os.CreateTemp("", "hsoj-output-*")
+		if err != nil {
+			return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
+		}
+		outputPath = outputFile.Name()
+		defer os.Remove(outputPath)
+		defer func() {
+			if outputFile != nil {
+				_ = outputFile.Close()
+			}
+		}()
+		// The epoch mtime distinguishes a missing contestant output from the pre-created empty file.
+		if err := os.Chtimes(outputPath, time.Unix(0, 0), time.Unix(0, 0)); err != nil {
+			return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
+		}
+	}
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
 		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
@@ -170,7 +215,11 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	}
 	defer cleanupCgroup(cgroupPath)
 
-	spec := launchSpec{Bwrap: r.config.Bwrap, CgroupPath: cgroupPath, Workspace: workspace, ReadOnlyWorkspace: limits.ReadOnlyWorkspace, Args: args}
+	outputLimitBytes := int64(0)
+	if limits.FileIO != nil {
+		outputLimitBytes = limits.OutputCap
+	}
+	spec := launchSpec{Bwrap: r.config.Bwrap, CgroupPath: cgroupPath, Workspace: workspace, ReadOnlyWorkspace: limits.ReadOnlyWorkspace, Args: args, FileIO: limits.FileIO, OutputLimitBytes: outputLimitBytes, OutputPath: outputPath}
 	encoded, err := json.Marshal(spec)
 	if err != nil {
 		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
@@ -199,9 +248,11 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	limitOutput := func() { killCgroup(cgroupPath) }
 	stdout := &limitedBuffer{max: int(limits.OutputCap), onLimit: limitOutput}
 	stderr := &limitedBuffer{max: int(limits.OutputCap), onLimit: limitOutput}
-	cmd.Stdout = stdout
+	if limits.FileIO == nil {
+		cmd.Stdout = stdout
+		cmd.Stdin = limits.Stdin
+	}
 	cmd.Stderr = stderr
-	cmd.Stdin = limits.Stdin
 	statusReader, statusWriter, err := os.Pipe()
 	if err != nil {
 		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
@@ -262,6 +313,9 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 			result.ExitCode = exitErr.ExitCode()
 			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 				result.Signal = status.Signal().String()
+				if limits.FileIO != nil && status.Signal() == syscall.SIGXFSZ {
+					result.OutputLimit = true
+				}
 			}
 		} else {
 			result.Stderr = append(result.Stderr, []byte(err.Error())...)
@@ -270,6 +324,23 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	}
 	if result.TimedOut || result.OutputLimit || result.OOMKilled {
 		result.InfrastructureError = false
+	}
+	if limits.FileIO != nil && !result.InfrastructureError && !result.TimedOut {
+		info, statErr := outputFile.Stat()
+		if statErr != nil {
+			result.InfrastructureError = true
+			result.Stderr = append(result.Stderr, []byte("\noutput file stat: "+statErr.Error())...)
+		} else if info.Size() > limits.OutputCap {
+			result.OutputLimit = true
+		} else if info.ModTime().After(time.Unix(0, 0)) {
+			if _, seekErr := outputFile.Seek(0, io.SeekStart); seekErr != nil {
+				result.InfrastructureError = true
+				result.Stderr = append(result.Stderr, []byte("\noutput file seek: "+seekErr.Error())...)
+			} else {
+				result.OutputFile = outputFile
+				outputFile = nil
+			}
+		}
 	}
 	return result
 }
@@ -289,7 +360,7 @@ func Launch(encoded string) error {
 	if err := os.WriteFile(filepath.Join(spec.CgroupPath, "cgroup.procs"), []byte(fmt.Sprint(os.Getpid())), 0600); err != nil {
 		return fmt.Errorf("join job cgroup: %w", err)
 	}
-	if err := applyRlimits(); err != nil {
+	if err := applyRlimits(spec.OutputLimitBytes); err != nil {
 		return fmt.Errorf("apply process limits: %w", err)
 	}
 	args := []string{"--die-with-parent", "--new-session", "--unshare-all", "--hostname", "hsoj-sandbox"}
@@ -305,6 +376,9 @@ func Launch(encoded string) error {
 	args = append(args, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
 	if spec.ReadOnlyWorkspace {
 		args = append(args, "--dir", "/build", "--ro-bind", filepath.Join(spec.Workspace, "main"), "/build/main", "--tmpfs", "/work")
+		if spec.FileIO != nil {
+			args = append(args, "--ro-bind", spec.FileIO.InputPath, filepath.Join("/work", spec.FileIO.InputName), "--bind", spec.OutputPath, filepath.Join("/work", spec.FileIO.OutputName))
+		}
 	} else {
 		args = append(args, "--bind", spec.Workspace, "/work")
 	}
@@ -324,12 +398,16 @@ func Launch(encoded string) error {
 	})
 }
 
-func applyRlimits() error {
+func applyRlimits(fileCap int64) error {
+	fsize := uint64(64 * 1024 * 1024)
+	if fileCap > 0 {
+		fsize = uint64(fileCap + 1)
+	}
 	limits := []struct {
 		resource int
 		value    uint64
 	}{
-		{syscall.RLIMIT_FSIZE, 64 * 1024 * 1024},
+		{syscall.RLIMIT_FSIZE, fsize},
 		{syscall.RLIMIT_CORE, 0},
 		{syscall.RLIMIT_NOFILE, 64},
 	}

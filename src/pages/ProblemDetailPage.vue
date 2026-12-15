@@ -4,6 +4,7 @@ import { RouterLink, useRoute } from 'vue-router'
 import { loadSession, viewer } from '../sites/session'
 import ProblemMarkdownView from '../components/ProblemMarkdownView.vue'
 import InlineProblemSubmit from '../components/InlineProblemSubmit.vue'
+import type { FileIO } from '../../shared/contracts/file-io'
 type Problem = {
   id: string
   kind: string
@@ -16,6 +17,7 @@ type Problem = {
   languages: string[]
   canEdit?: boolean
   revision?: number
+  fileIO?: FileIO
 }
 const route = useRoute(),
   problem = ref<Problem | null>(null),
@@ -130,6 +132,11 @@ watch(slug, () => void load())
           class="problem-tag"
           >{{ tag }}</span
         >
+        <span v-if="problem.fileIO" class="file-io-meta">
+          输入文件：<code>{{ problem.fileIO.input }}</code> 输出文件：<code>{{
+            problem.fileIO.output
+          }}</code>
+        </span>
       </div>
       <p v-if="problem.hasTestdata === false" class="notice">
         此题尚未配置测试数据，暂不可提交评测。
@@ -204,5 +211,11 @@ watch(slug, () => void load())
     align-items: flex-start;
     flex-direction: column;
   }
+}
+.file-io-meta {
+  overflow-wrap: anywhere;
+}
+.file-io-meta code {
+  overflow-wrap: anywhere;
 }
 </style>

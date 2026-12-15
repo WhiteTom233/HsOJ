@@ -353,6 +353,7 @@ export async function handleSubmissions(
       memoryMb: Number.isFinite(Number(state.memoryMb))
         ? Number(state.memoryMb)
         : undefined,
+      ...(state.fileIO ? { fileIO: state.fileIO } : {}),
     }
 
     const id = crypto.randomUUID()

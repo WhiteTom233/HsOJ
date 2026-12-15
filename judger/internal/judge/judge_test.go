@@ -36,10 +36,10 @@ func compiledRunner(runResults ...sandbox.RunResult) *fakeRunner {
 }
 
 func TestOutputComparisonIgnoresTrailingWhitespace(t *testing.T) {
-	if !equalOutput("answer  \r\nsecond\t\n", "answer\nsecond") {
+	if !sameAnswer([]byte("answer  \r\nsecond\t\n"), []byte("answer\nsecond")) {
 		t.Fatal("trailing whitespace should be ignored")
 	}
-	if equalOutput("wrong\n", "right\n") {
+	if sameAnswer([]byte("wrong\n"), []byte("right\n")) {
 		t.Fatal("different output should not compare equal")
 	}
 }

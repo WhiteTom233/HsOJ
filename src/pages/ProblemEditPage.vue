@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import TestdataWorkspace from '../components/TestdataWorkspace.vue'
 import ProblemMarkdownEditor from '../components/ProblemMarkdownEditor.vue'
 import { prepareTestdata } from '../sites/testdata-transfer'
+import { parseFileIO, type FileIO } from '../../shared/contracts/file-io'
 import {
   emptyTestdata,
   readTestdata,
@@ -21,6 +22,7 @@ type Problem = {
   limits: TestdataLimits
   testdata: Testdata
   revision: number
+  fileIO?: FileIO
 }
 const route = useRoute(),
   router = useRouter()
@@ -40,6 +42,9 @@ const form = ref({
   title: '',
   statement: '',
   kind: 'program' as 'program' | 'output-only',
+  fileIOEnabled: false,
+  inputFile: '',
+  outputFile: '',
   limits: { timeMs: 2000, memoryMb: 256 } as TestdataLimits,
 })
 const workspace = ref<InstanceType<typeof TestdataWorkspace> | null>(null)
@@ -77,6 +82,9 @@ async function load() {
         title: '',
         statement: '',
         kind: 'program',
+        fileIOEnabled: false,
+        inputFile: '',
+        outputFile: '',
         limits: { timeMs: 2000, memoryMb: 256 },
       }
       tagsText.value = ''
@@ -91,6 +99,9 @@ async function load() {
         title: p.title,
         statement: p.statement || '',
         kind: p.kind || 'program',
+        fileIOEnabled: Boolean(p.fileIO),
+        inputFile: p.fileIO?.input || '',
+        outputFile: p.fileIO?.output || '',
         limits: { ...p.limits },
       }
       tagsText.value = (p.tags || []).join(', ')
@@ -131,9 +142,31 @@ async function save() {
       form.value.limits.memoryMb > 512
         ? '时间限制须为 100–5000 毫秒，内存限制须为 32–512 MiB。'
         : ''
+    const fileIO =
+      form.value.kind === 'program' && form.value.fileIOEnabled
+        ? parseFileIO({
+            input: form.value.inputFile,
+            output: form.value.outputFile,
+          })
+        : null
+    const fileIOError =
+      form.value.kind !== 'program' || !form.value.fileIOEnabled
+        ? ''
+        : !form.value.inputFile.trim() || !form.value.outputFile.trim()
+          ? '请填写输入和输出文件名。'
+          : form.value.inputFile.trim() === form.value.outputFile.trim()
+            ? '输入和输出文件名不能相同。'
+            : !fileIO
+              ? '文件名须以字母、数字或下划线开头，只能包含英文字母、数字、下划线、连字符和点，且不能包含连续的点。'
+              : ''
     const testdataError = validateTestdata(testdata.value) || ''
     const validationError =
-      titleError || slugError || statementError || limitsError || testdataError
+      titleError ||
+      slugError ||
+      statementError ||
+      limitsError ||
+      fileIOError ||
+      testdataError
     if (validationError) {
       saveError.value = validationError
       activeTab.value =
@@ -141,7 +174,9 @@ async function save() {
           ? 'details'
           : statementError
             ? 'statement'
-            : 'testdata'
+            : fileIOError
+              ? 'details'
+              : 'testdata'
       return
     }
     uploadProgress.value = null
@@ -161,6 +196,7 @@ async function save() {
         .map((x) => x.trim())
         .filter(Boolean),
       limits: form.value.limits,
+      ...(fileIO ? { fileIO } : {}),
       testdata: preparedTestdata,
       ...(problem.value ? { revision: problem.value.revision } : {}),
     }
@@ -257,6 +293,28 @@ onMounted(load)
           <label class="wide"
             >标签（逗号分隔）<input v-model="tagsText" placeholder="数组, 入门"
           /></label>
+          <div v-if="form.kind === 'program'" class="file-io wide">
+            <label class="toggle"
+              ><input v-model="form.fileIOEnabled" type="checkbox" />
+              <span>文件 IO</span></label
+            >
+            <div v-if="form.fileIOEnabled" class="file-io-fields">
+              <label
+                >输入文件名<input
+                  v-model.trim="form.inputFile"
+                  required
+                  maxlength="128"
+                  placeholder="xxx.in"
+              /></label>
+              <label
+                >输出文件名<input
+                  v-model.trim="form.outputFile"
+                  required
+                  maxlength="128"
+                  placeholder="xxx.out"
+              /></label>
+            </div>
+          </div>
         </section>
         <section v-show="activeTab === 'statement'" class="statement-panel">
           <ProblemMarkdownEditor v-model="form.statement" />
@@ -379,6 +437,35 @@ textarea {
   }
   .panel {
     padding: 14px;
+  }
+}
+.file-io {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+.file-io .toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-io label {
+  min-width: 0;
+}
+.file-io .toggle input {
+  width: auto;
+  accent-color: var(--primary);
+}
+.file-io-fields {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 600px) {
+  .file-io-fields {
+    grid-template-columns: 1fr;
+    min-width: 0;
   }
 }
 </style>

@@ -12,6 +12,14 @@ import (
 	"github.com/WhiteTom233/HsOJ/judger/internal/protocol"
 )
 
+type leaseState uint8
+
+const (
+	leaseCurrent leaseState = iota
+	leaseSuperseded
+	leaseLost
+)
+
 type Worker struct {
 	ID           int
 	Client       *client.Client
@@ -29,7 +37,10 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	}
 	log.Printf("worker %d claimed submission %s attempt=%d", w.ID, job.ID, job.Attempt)
 	result, lost := w.runWithHeartbeat(ctx, job)
-	if lost {
+	if lost == leaseSuperseded {
+		return false, nil
+	}
+	if lost == leaseLost {
 		return false, fmt.Errorf("job lease lost")
 	}
 	if ctx.Err() != nil {
@@ -38,6 +49,10 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := w.Client.Finish(finishCtx, job, result); err != nil {
+		var status *client.StatusError
+		if errors.As(err, &status) && status.Code == 409 {
+			return false, nil
+		}
 		return true, err
 	}
 	return true, nil
@@ -56,10 +71,10 @@ func (w *Worker) Run(ctx context.Context) {
 		}
 	}
 }
-func (w *Worker) runWithHeartbeat(ctx context.Context, job *protocol.Job) (protocol.Result, bool) {
+func (w *Worker) runWithHeartbeat(ctx context.Context, job *protocol.Job) (protocol.Result, leaseState) {
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	lost := make(chan bool, 1)
+	lost := make(chan leaseState, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -76,14 +91,19 @@ func (w *Worker) runWithHeartbeat(ctx context.Context, job *protocol.Job) (proto
 				hcancel()
 				if err != nil {
 					var status *client.StatusError
-					if errors.As(err, &status) && (status.Code == 401 || status.Code == 403 || status.Code == 409) {
-						lost <- true
+					if errors.As(err, &status) && status.Code == 409 {
+						lost <- leaseSuperseded
+						cancel()
+						return
+					}
+					if errors.As(err, &status) && (status.Code == 401 || status.Code == 403) {
+						lost <- leaseLost
 						cancel()
 						return
 					}
 					fails++
 					if fails >= 3 {
-						lost <- true
+						lost <- leaseLost
 						cancel()
 						return
 					}
@@ -100,7 +120,10 @@ func (w *Worker) runWithHeartbeat(ctx context.Context, job *protocol.Job) (proto
 	case l := <-lost:
 		return result, l
 	default:
-		return result, ctx.Err() != nil
+		if ctx.Err() != nil {
+			return result, leaseLost
+		}
+		return result, leaseCurrent
 	}
 }
 func sleep(ctx context.Context, d time.Duration) {

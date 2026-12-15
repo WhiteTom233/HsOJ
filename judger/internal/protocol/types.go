@@ -1,5 +1,32 @@
 package protocol
 
+import "strings"
+
+type FileIO struct {
+	Input  string `json:"input"`
+	Output string `json:"output"`
+}
+
+func (f FileIO) Valid() bool {
+	valid := func(s string) bool {
+		if len(s) < 1 || len(s) > 128 || strings.Contains(s, "..") {
+			return false
+		}
+		okStart := s[0] >= 'A' && s[0] <= 'Z' || s[0] >= 'a' && s[0] <= 'z' || s[0] >= '0' && s[0] <= '9' || s[0] == '_'
+		if !okStart {
+			return false
+		}
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	return valid(f.Input) && valid(f.Output) && f.Input != f.Output
+}
+
 type Profile struct {
 	Compiler     string `json:"compiler"`
 	Standard     string `json:"standard"`
@@ -65,6 +92,7 @@ type Job struct {
 	Tests           []TestCase `json:"tests,omitempty"`
 	Limits          Limits     `json:"limits"`
 	Testdata        *Testdata  `json:"testdata,omitempty"`
+	FileIO          *FileIO    `json:"fileIO,omitempty"`
 }
 
 type CaseResult struct {
@@ -119,6 +147,6 @@ func SupportedProfiles() []Profile {
 func PollCapabilities() Capabilities {
 	return Capabilities{
 		Profiles: SupportedProfiles(),
-		Features: []string{"testdata-assets-v1", "case-limits-v1", "memory-usage-v1"},
+		Features: []string{"testdata-assets-v1", "case-limits-v1", "memory-usage-v1", "file-io-v1"},
 	}
 }

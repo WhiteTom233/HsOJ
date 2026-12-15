@@ -7,6 +7,7 @@ import {
   handleProblemData,
   partList,
 } from './chunks'
+import { parseFileIO } from '../../../shared/contracts/file-io'
 import {
   fromLegacyCases,
   testdataFileBytes,
@@ -68,6 +69,7 @@ const view = (p: Problem, actor: Awaited<ReturnType<typeof getActor>>) => {
     languages: p.kind === 'output-only' ? ['output-only'] : ['cpp-native'],
     canEdit: canEdit(p, actor),
     hasTestdata: raw.hasTestdata !== false,
+    ...(raw.fileIO ? { fileIO: parseFileIO(raw.fileIO) } : {}),
     revision: Number(p.revision) || 1,
   }
 }
@@ -387,6 +389,7 @@ export async function handleProblems(
         'limits',
         'revision',
         'testdata',
+        'fileIO',
       ]) ||
       (b.slug !== undefined && b.slug !== p.slug)
     )
@@ -404,6 +407,9 @@ export async function handleProblems(
     } catch {
       return fail(400, 'invalid_problem', 'Problem chunk references conflict')
     }
+    const fileIO = b.fileIO === undefined ? null : parseFileIO(b.fileIO)
+    if (b.fileIO !== undefined && (kind === 'output-only' || !fileIO))
+      return fail(400, 'invalid_problem', 'File I/O configuration is invalid')
     const limits = {
       timeMs: num(
         (b.limits as Record<string, unknown> | undefined)?.timeMs,
@@ -419,6 +425,7 @@ export async function handleProblems(
       ),
       languages: kind === 'output-only' ? ['output-only'] : ['cpp-native'],
       hasTestdata: canonicalTestdata.groups.some((g) => g.cases.length > 0),
+      ...(fileIO ? { fileIO } : {}),
       testdataBytes: canonicalTestdata.files.reduce(
         (total, file) => total + testdataFileBytes(file),
         0,
@@ -491,8 +498,15 @@ export async function handleProblems(
           p.id,
         ),
         env.DB.prepare(
-          'UPDATE submissions SET cases_key=? WHERE problem_id=? AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)',
-        ).bind(newKey, p.id, p.id, newKey, revision + 1),
+          "UPDATE submissions SET cases_key=?,limits_json=?,status=CASE WHEN status='running' THEN 'queued' ELSE status END,attempts=CASE WHEN status='running' THEN MAX(0,attempts-1) ELSE attempts END,node_id=NULL,lease_until=NULL,lease_token=NULL WHERE problem_id=? AND status IN ('queued','running') AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)",
+        ).bind(
+          newKey,
+          JSON.stringify(limits),
+          p.id,
+          p.id,
+          newKey,
+          revision + 1,
+        ),
         env.DB.prepare(
           'UPDATE batch_problems SET cases_key=?,limits_json=? WHERE problem_id=? AND EXISTS(SELECT 1 FROM problems WHERE id=? AND cases_key=? AND revision=?)',
         ).bind(
@@ -652,6 +666,7 @@ export async function handleProblems(
       'kind',
       'limits',
       'testdata',
+      'fileIO',
     ])
   )
     return fail(
@@ -671,6 +686,9 @@ export async function handleProblems(
   } catch {
     return fail(400, 'invalid_problem', 'Problem chunk references conflict')
   }
+  const fileIO = b.fileIO === undefined ? null : parseFileIO(b.fileIO)
+  if (b.fileIO !== undefined && (kind === 'output-only' || !fileIO))
+    return fail(400, 'invalid_problem', 'File I/O configuration is invalid')
   const limits = {
     timeMs: num(
       (b.limits as Record<string, unknown> | undefined)?.timeMs,
@@ -686,6 +704,7 @@ export async function handleProblems(
     ),
     languages: kind === 'output-only' ? ['output-only'] : ['cpp-native'],
     hasTestdata: canonicalTestdata.groups.some((g) => g.cases.length > 0),
+    ...(fileIO ? { fileIO } : {}),
     testdataBytes: canonicalTestdata.files.reduce(
       (total, file) => total + testdataFileBytes(file),
       0,
@@ -763,6 +782,7 @@ export async function handleProblems(
         ),
         limits: { timeMs: limits.timeMs, memoryMb: limits.memoryMb },
         hasTestdata: limits.hasTestdata,
+        ...(limits.fileIO ? { fileIO: limits.fileIO } : {}),
         caseCount: limits.caseCount,
         languages: limits.languages,
         canEdit: true,

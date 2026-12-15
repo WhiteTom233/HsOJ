@@ -3,14 +3,13 @@ package judge
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/WhiteTom233/HsOJ/judger/internal/cache"
 	"github.com/WhiteTom233/HsOJ/judger/internal/client"
@@ -91,6 +90,9 @@ func New(cfg Config, c *client.Client, runner *sandbox.Runner) (*Engine, error) 
 }
 
 func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
+	if job.FileIO != nil && !job.FileIO.Valid() {
+		return judgeError("Invalid file I/O configuration")
+	}
 	if job.Testdata == nil && len(job.Tests) == 0 {
 		return protocol.Result{Verdict: "JE", Message: "job contains no test data"}
 	}
@@ -148,41 +150,30 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 		if memoryMb <= 0 {
 			memoryMb = 128
 		}
-		input, err := os.Open(test.InputPath)
-		if err != nil {
-			return protocol.Result{Verdict: "JE", Cases: results, Message: "Unable to load test data"}
+		var input *os.File
+		limits := sandbox.RunLimits{WallTime: time.Duration(timeMs) * time.Millisecond, MemoryMB: memoryMb, OutputCap: maxExpectedBytes, ReadOnlyWorkspace: true}
+		if job.FileIO == nil {
+			input, err = os.Open(test.InputPath)
+			if err != nil {
+				return protocol.Result{Verdict: "JE", Cases: results, Message: "Unable to load test data"}
+			}
+			limits.Stdin = input
+		} else {
+			limits.FileIO = &sandbox.FileIO{InputPath: test.InputPath, InputName: job.FileIO.Input, OutputName: job.FileIO.Output}
 		}
-		run := e.Sandbox.Run(ctx, workspace, []string{"/build/main"}, sandbox.RunLimits{
-			WallTime: time.Duration(timeMs) * time.Millisecond,
-			MemoryMB: memoryMb, OutputCap: maxExpectedBytes,
-			Stdin: input, ReadOnlyWorkspace: true,
-		})
-		_ = input.Close()
+		run := e.Sandbox.Run(ctx, workspace, []string{"/build/main"}, limits)
+		if input != nil {
+			_ = input.Close()
+		}
 		if run.InfrastructureError || ctx.Err() != nil {
+			if run.OutputFile != nil {
+				_ = run.OutputFile.Close()
+			}
 			return protocol.Result{Verdict: "JE", Cases: results, Message: "Judging was interrupted"}
 		}
-		verdict := "AC"
-		switch {
-		case run.TimedOut || run.CPUTime > time.Duration(timeMs)*time.Millisecond:
-			verdict = "TLE"
-		case run.OOMKilled || run.MemoryLimit || run.PeakMemoryBytes > int64(memoryMb)*1024*1024:
-			verdict = "MLE"
-		case run.OutputLimit:
-			verdict = "OLE"
-		case run.ExitCode != 0:
-			verdict = "RE"
-		default:
-			expected, err := readExpected(test.ExpectedPath)
-			if err != nil {
-				var tooLarge expectedOutputTooLargeError
-				if errors.As(err, &tooLarge) {
-					return protocol.Result{Verdict: "JE", Cases: results, Message: "Expected output exceeds the 64 MiB limit"}
-				}
-				return protocol.Result{Verdict: "JE", Cases: results, Message: "Unable to load expected output"}
-			}
-			if !equalOutput(string(run.Stdout), string(expected)) {
-				verdict = "WA"
-			}
+		verdict, caseMessage := evaluateRun(run, test.ExpectedPath, job.FileIO != nil, timeMs, memoryMb)
+		if caseMessage != "" {
+			return protocol.Result{Verdict: "JE", Cases: results, Message: caseMessage}
 		}
 		results = append(results, protocol.CaseResult{
 			Verdict: verdict, TimeMs: elapsedMilliseconds(run),
@@ -321,39 +312,88 @@ func firstPositive(a, b int) int {
 	return b
 }
 
-func equalOutput(actual, expected string) bool {
-	return normalize(actual) == normalize(expected)
-}
-
-func readExpected(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+func evaluateRun(run sandbox.RunResult, expectedPath string, fileMode bool, timeMs, memoryMb int) (string, string) {
+	output := run.OutputFile
+	if output != nil {
+		defer output.Close()
+	}
+	switch {
+	case run.TimedOut || run.CPUTime > time.Duration(timeMs)*time.Millisecond:
+		return "TLE", ""
+	case run.OOMKilled || run.MemoryLimit || run.PeakMemoryBytes > int64(memoryMb)*1024*1024:
+		return "MLE", ""
+	case run.OutputLimit:
+		return "OLE", ""
+	case run.ExitCode != 0:
+		return "RE", ""
+	}
+	info, err := os.Stat(expectedPath)
 	if err != nil {
-		return nil, err
+		return "", "Unable to load expected output"
 	}
 	if info.Size() > maxExpectedBytes {
-		return nil, expectedOutputTooLargeError{}
+		return "", "Expected output exceeds the 64 MiB limit"
 	}
-	return os.ReadFile(path)
+	if !fileMode {
+		expected, err := os.ReadFile(expectedPath)
+		if err != nil {
+			return "", "Unable to load expected output"
+		}
+		if sameAnswer(run.Stdout, expected) {
+			return "AC", ""
+		}
+		return "WA", ""
+	}
+	if output == nil {
+		return "WA", ""
+	}
+	matched, err := equalOutputFile(output, expectedPath, info.Size())
+	if err != nil {
+		return "", "Unable to read program output"
+	}
+	if matched {
+		return "AC", ""
+	}
+	return "WA", ""
 }
 
-type expectedOutputTooLargeError struct{}
-
-func (expectedOutputTooLargeError) Error() string { return "expected output exceeds the 64 MiB limit" }
+func equalOutputFile(actual *os.File, expectedPath string, expectedSize int64) (bool, error) {
+	info, err := actual.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxExpectedBytes {
+		return false, nil
+	}
+	if expectedSize > maxExpectedBytes {
+		return false, nil
+	}
+	var actualData []byte
+	if info.Size() > 0 {
+		actualData, err = syscall.Mmap(int(actual.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+		if err != nil {
+			return false, err
+		}
+		defer syscall.Munmap(actualData)
+	}
+	expected, err := os.Open(expectedPath)
+	if err != nil {
+		return false, err
+	}
+	defer expected.Close()
+	var expectedData []byte
+	if expectedSize > 0 {
+		expectedData, err = syscall.Mmap(int(expected.Fd()), 0, int(expectedSize), syscall.PROT_READ, syscall.MAP_PRIVATE)
+		if err != nil {
+			return false, err
+		}
+		defer syscall.Munmap(expectedData)
+	}
+	return sameAnswer(actualData, expectedData), nil
+}
 
 func judgeError(message string) protocol.Result {
 	return protocol.Result{Verdict: "JE", Message: message}
-}
-
-func normalize(value string) string {
-	value = strings.ReplaceAll(value, "\r\n", "\n")
-	value = strings.ReplaceAll(value, "\r", "\n")
-	value = strings.ReplaceAll(value, "\u2028", "\n")
-	value = strings.ReplaceAll(value, "\u2029", "\n")
-	lines := strings.Split(value, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimRight(lines[i], " \t")
-	}
-	return strings.TrimRightFunc(strings.Join(lines, "\n"), unicode.IsSpace)
 }
 
 func trimMessage(data []byte) string {

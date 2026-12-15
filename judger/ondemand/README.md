@@ -31,6 +31,8 @@ bash judger/ondemand/run.sh /absolute/private/workdir --drain
 
 各模式互斥。每个测试点的标准输出和参考答案上限均为 64 MiB。评测任务需要通过站点管理配置的原生节点与上传清单才能进入队列；对应的 chunk 清单必须由同一个站点项目配对提供，才能复用数据块。
 
+编程题可在编辑器“基本信息”中启用文件 IO，并设置输入、输出文件名。文件名区分大小写，只允许 1–128 个 ASCII 字符 `A-Z`、`a-z`、`0-9`、`_`、`.`、`-`。名称必须以字母、数字或下划线开头，不能包含路径或 `..`，输入与输出名必须不同。批量测试别名也必须各不相同。批量别名只匹配提交的源文件，不会覆盖配置的输入或输出文件名。启用后程序必须读取指定输入文件并写入指定输出文件。评测只检查输出文件，不回退到标准输出。未创建输出文件判 WA。显式创建的空输出文件会照常与标准答案比较。仅输出题不能启用文件 IO。原生节点需声明 `file-io-v1` 功能。输入文件只读挂载，输出写入私有临时 tmpfs，单文件最多 64 MiB。题目设置的时间与内存限制仍然生效。
+
 ## 会话凭据
 
 凭据由站点所有者维护。当前操作需有权访问这个固定站点项目，并通过 `get_site` 取回该项目**已有**的私有服务 token。仅在 runner 输出 `READY: input hidden` 后，使用受信任工具在内存中将一行 JSON 写入其隐藏 stdin，格式如下：
@@ -53,3 +55,11 @@ HSOJ_NATIVE_GUARD=/absolute/private/workdir/native-guard HSOJ_SMOKE_BINARY=/abso
 ```
 
 未设置 `HSOJ_SMOKE_BINARY` 时测试会跳过。此测试不是线上任务检查，也不会代替 `--check` 的 heartbeat。
+
+文件 IO 原生测试需先准备工作目录并编译 guard，然后设置其绝对路径运行 judge 测试：
+
+```sh
+cd judger
+gcc -O2 -Wall -Wextra -Werror -o /absolute/private/workdir/native-guard ondemand/native/guard.c -l:libseccomp.so.2
+HSOJ_NATIVE_GUARD=/absolute/private/workdir/native-guard go test ./internal/judge -run TestFileIO -count=1
+```

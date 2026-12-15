@@ -826,3 +826,106 @@ test('parallel native nodes receive distinct jobs and leases stay node-bound', a
   const newFinish = { ...oldFinish, leaseToken: recovered.data.job.leaseToken }
   assert.equal((await callNode('claim-one', 'finish', newFinish)).response.status, 200)
 })
+
+
+test('file I/O configuration validates, appears in views, and requires capable native workers', async () => {
+  const user = 'file-io-author'
+  const body = { ...problemBody('file-io-practice'), fileIO: { input: ' input.txt ', output: 'answer.out' } }
+  const created = await call('/api/problems', { method: 'POST', user, body })
+  assert.equal(created.response.status, 201, JSON.stringify(created.data))
+  assert.deepEqual(created.data.problem.fileIO, { input: 'input.txt', output: 'answer.out' })
+  assert.deepEqual((await call('/api/problems/file-io-practice')).data.problem.fileIO, { input: 'input.txt', output: 'answer.out' })
+  assert.deepEqual((await call('/api/problems/file-io-practice/edit', { user })).data.problem.fileIO, { input: 'input.txt', output: 'answer.out' })
+  let invalidIndex = 0
+  for (const fileIO of [{ input: 'a', output: 'a' }, { input: '../a', output: 'b' }, { input: 'a', output: 'b', extra: true }]) {
+    const invalid = await call('/api/problems', { method: 'POST', user, body: { ...problemBody(`bad-file-io-${invalidIndex++}`), fileIO } })
+    assert.equal(invalid.response.status, 400)
+  }
+  const invalidEdit = await call('/api/problems/file-io-practice/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata: makeTestdata(), fileIO: { input: 'x', output: 'y' }, kind: 'output-only' } })
+  assert.equal(invalidEdit.response.status, 400)
+  db.prepare("UPDATE submissions SET status='finished' WHERE language='cpp-native' AND status='queued'").run()
+  const submit = await call('/api/submissions', { method: 'POST', user, body: { problem: 'file-io-practice', language: 'cpp-native', source: 'int main(){}' } })
+  assert.equal(submit.response.status, 201, JSON.stringify(submit.data))
+  const legacyPoll = await nativeCall('poll', pollBody)
+  assert.equal(legacyPoll.response.status, 200)
+  assert.equal(legacyPoll.data.job, null)
+  assert.equal(db.prepare('SELECT attempts FROM submissions WHERE id=?').get(submit.data.submission.id).attempts, 0)
+  const capableBody = { ...pollBody, capabilities: { ...pollBody.capabilities, features: ['file-io-v1'] } }
+  const modern = await nativeCall('poll', capableBody)
+  assert.equal(modern.data.job.id, submit.data.submission.id)
+  assert.deepEqual(modern.data.job.fileIO, { input: 'input.txt', output: 'answer.out' })
+  await nativeCall('finish', { id: modern.data.job.id, leaseToken: modern.data.job.leaseToken, result: { verdict: 'AC', score: 100, cases: modern.data.job.tests.map(() => ({ verdict: 'AC' })) } })
+  const disabled = await call('/api/problems/file-io-practice/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata: makeTestdata() } })
+  assert.equal(disabled.response.status, 200)
+  assert.equal((await call('/api/problems/file-io-practice')).data.problem.fileIO, undefined)
+})
+
+test('batch aliases and appended entrants retain file I/O in asset manifest jobs', async () => {
+  const author = 'file-io-batch-author'
+  const problem = await call('/api/problems', {
+    method: 'POST', user: author,
+    body: { ...problemBody('file-io-batch'), fileIO: { input: 'data.in', output: 'data.out' } },
+  })
+  assert.equal(problem.response.status, 201, JSON.stringify(problem.data))
+  const start = await call('/api/batches', {
+    method: 'POST', user: author,
+    body: {
+      name: 'File I/O batch', problems: [{ slug: 'file-io-batch', label: 'Alias' }],
+      programs: [{ name: 'First', label: 'Alias', path: 'first.cpp', source: 'int main(){}' }],
+      skipped: [], more: true,
+    },
+  })
+  assert.equal(start.response.status, 201, JSON.stringify(start.data))
+  const batchId = start.data.batch.id
+  const append = await call(`/api/batches/${batchId}/append`, {
+    method: 'POST', user: author,
+    body: { programs: [{ name: 'Second', label: 'Alias', path: 'second.cpp', source: 'int main(){}' }], more: false },
+  })
+  assert.equal(append.response.status, 200, JSON.stringify(append.data))
+  const capable = { ...assetPollBody, capabilities: { ...assetPollBody.capabilities, features: [...assetPollBody.capabilities.features, 'file-io-v1'] } }
+  const jobs = []
+  for (let i = 0; i < 2; i++) {
+    const poll = await nativeCall('poll', capable)
+    assert.equal(poll.response.status, 200, JSON.stringify(poll.data))
+    assert.deepEqual(poll.data.job.fileIO, { input: 'data.in', output: 'data.out' })
+    jobs.push(poll.data.job)
+    const caseCount = poll.data.job.testdata.groups.reduce((n, group) => n + group.cases.length, 0)
+    const finish = await nativeCall('finish', {
+      id: poll.data.job.id, leaseToken: poll.data.job.leaseToken,
+      result: { verdict: 'AC', score: 100, cases: Array.from({ length: caseCount }, () => ({ verdict: 'AC' })) },
+    })
+    assert.equal(finish.response.status, 200, JSON.stringify(finish.data))
+  }
+  assert.equal(new Set(jobs.map((job) => job.id)).size, 2)
+})
+
+
+test('problem data replacement revokes running lease without consuming an attempt', async () => {
+  const user = 'file-io-lease-owner'
+  const created = await call('/api/problems', { method: 'POST', user, body: { ...problemBody('file-io-lease'), fileIO: { input: 'old.in', output: 'old.out' } } })
+  assert.equal(created.response.status, 201)
+  db.prepare("UPDATE submissions SET status='finished' WHERE language='cpp-native' AND status='queued'").run()
+  const submitted = await call('/api/submissions', { method: 'POST', user, body: { problem: 'file-io-lease', language: 'cpp-native', source: 'int main(){}' } })
+  const capable = { ...pollBody, capabilities: { ...pollBody.capabilities, features: ['file-io-v1', 'testdata-assets-v1'] } }
+  const original = await nativeCall('poll', capable)
+  assert.equal(original.data.job.id, submitted.data.submission.id)
+  assert.equal(original.data.job.attempt, 1)
+  const changedData = { files: [{ path: 'new.in', content: 'x\n' }, { path: 'new.out', content: 'private-answer-token' }], groups: [{ id: 'main', name: 'Main', score: 100, mode: 'sum', dependsOn: [], cases: [{ input: 'new.in', output: 'new.out' }] }], subtasks: false }
+  const edited = await call('/api/problems/file-io-lease/edit', { method: 'POST', user, body: { ...editProblemBody(), revision: 1, testdata: changedData, fileIO: { input: 'new.in', output: 'new.out' } } })
+  assert.equal(edited.response.status, 200, JSON.stringify(edited.data))
+  const stale = await nativeCall('finish', { id: original.data.job.id, leaseToken: original.data.job.leaseToken, result: { verdict: 'AC', score: 100, cases: [{ verdict: 'AC' }] } })
+  assert.equal(stale.response.status, 409)
+  const current = db.prepare('SELECT status,attempts,node_id,lease_token,lease_until FROM submissions WHERE id=?').get(submitted.data.submission.id)
+  assert.equal(current.status, 'queued')
+  assert.equal(current.attempts, 0)
+  assert.equal(current.node_id, null)
+  const oldWorker = await nativeCall('poll', pollBody)
+  assert.equal(oldWorker.data.job, null)
+  const newJob = await nativeCall('poll', capable)
+  assert.equal(newJob.data.job.id, submitted.data.submission.id)
+  assert.equal(newJob.data.job.attempt, 1)
+  assert.deepEqual(newJob.data.job.fileIO, { input: 'new.in', output: 'new.out' })
+  assert.equal(newJob.data.job.testdata.groups[0].cases[0].input, 'new.in')
+  const done = await nativeCall('finish', { id: newJob.data.job.id, leaseToken: newJob.data.job.leaseToken, result: { verdict: 'AC', score: 100, cases: [{ verdict: 'AC' }] } })
+  assert.equal(done.response.status, 200)
+})

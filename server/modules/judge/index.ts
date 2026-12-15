@@ -2,6 +2,7 @@ import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
 import { readTestdata, scoreTestdataWithGroups, type Testdata } from '../../../shared/contracts/testdata'
 import { streamJobJson, streamJobManifest } from '../problems/read-data'
+import { parseFileIO, type FileIO } from '../../../shared/contracts/file-io'
 
 const LEASE_MS = 10 * 60_000
 const MAX_ATTEMPTS = 3
@@ -47,6 +48,7 @@ type Job = {
   tests?: TestCase[]
   limits: { timeMs: number; memoryMb: number }
   testdata?: import('../../../shared/contracts/testdata').Testdata
+  fileIO?: FileIO
 }
 
 const stampIso = () => new Date().toISOString()
@@ -231,6 +233,7 @@ async function claim(
   bucket: Env['BUCKET'],
   profiles: CompilerProfile[],
   assetMode = false,
+  fileIOMode = false,
   node: string,
 ): Promise<Job | null> {
   const stamp = Date.now()
@@ -254,9 +257,9 @@ async function claim(
          AND (s.scope='practice' AND s.batch_id IS NULL OR
            s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
              SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))
-         AND (${profileClause}) ORDER BY s.created_at,s.id LIMIT 1) RETURNING id,user_id,source_key,cases_key,limits_json,standard,optimization,attempts`
+         AND (${profileClause}) AND (? OR json_extract(s.limits_json,'$.fileIO') IS NULL) ORDER BY s.created_at,s.id LIMIT 1) RETURNING id,user_id,source_key,cases_key,limits_json,standard,optimization,attempts`
     )
-    .bind(leaseToken, leaseUntil, node, stampIso(), ...binds)
+    .bind(leaseToken, leaseUntil, node, stampIso(), ...binds, fileIOMode ? 1 : 0)
     .first<{
       id: string
       user_id: string
@@ -357,6 +360,7 @@ async function claim(
   } catch {
     /* use bounded defaults */
   }
+  const fileIO = parseFileIO(limits.fileIO)
   const timeMs = Math.max(
     50,
     Math.min(5000, Number(limits.timeMs ?? limits.time_ms) || 1000),
@@ -375,6 +379,7 @@ async function claim(
     source: await sourceObj.text(),
     ...(assetMode ? {} : { tests }),
     limits: { timeMs, memoryMb },
+    ...(fileIO ? { fileIO } : {}),
     ...(assetMode || testdata.files.some((file) => file.chunks?.length)
       ? { testdata }
       : {}),
@@ -608,6 +613,7 @@ export async function handleJudge(
           ? (caps as Record<string, unknown>).features
           : null
       const assetMode = Array.isArray(features) && features.includes('testdata-assets-v1')
+      const fileIOMode = Array.isArray(features) && features.includes('file-io-v1')
       if (
         input.protocolVersion !== 1 ||
         !Array.isArray(profiles) ||
@@ -629,7 +635,7 @@ export async function handleJudge(
         ),
       )
       await touchNode(env.DB, id, tokenHash, machineStats(input.machine))
-      const job = await claim(env.DB, env.BUCKET, acceptedProfiles, assetMode, id)
+      const job = await claim(env.DB, env.BUCKET, acceptedProfiles, assetMode, fileIOMode, id)
       if (job?.testdata) {
         const iterator = assetMode
           ? streamJobManifest(job as unknown as Record<string, unknown>, job.testdata)
