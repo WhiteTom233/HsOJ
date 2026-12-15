@@ -65,7 +65,6 @@ func main() {
 			workers = min(workers, max(1, (available-512)/1024))
 		}
 	}
-	idleSeconds := envInt("HSOJ_IDLE_SECONDS", 30)
 	pollInterval := time.Duration(envInt("HSOJ_POLL_INTERVAL_MS", 2000)) * time.Millisecond
 	bwrap := env("HSOJ_BWRAP", "bwrap")
 	cgroupRoot := env("HSOJ_CGROUP_ROOT", "")
@@ -144,10 +143,7 @@ func main() {
 				drainWorkers = 1
 			}
 			log.Printf("workers=%d", drainWorkers)
-			drainIdle := time.Duration(idleSeconds) * time.Second
-			if *channelMode {
-				drainIdle = 0
-			}
+			drainIdle := drainIdleDuration(os.Getenv("HSOJ_IDLE_SECONDS"))
 			count, err = worker.Drain(boundedCtx, drainWorkers, drainIdle, pollInterval, func(ctx context.Context, id int) (bool, error) {
 				return (&worker.Worker{ID: id, Client: api, Engine: engine, PollInterval: pollInterval}).ProcessOne(ctx)
 			})
@@ -220,4 +216,20 @@ func memAvailableMiB() (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func drainIdleDuration(value string) time.Duration {
+	const minimum = 2 * time.Hour
+	if value == "" {
+		return minimum
+	}
+	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || seconds < 0 || seconds > int64((time.Duration(1<<63-1))/time.Second) {
+		return minimum
+	}
+	duration := time.Duration(seconds) * time.Second
+	if duration < minimum {
+		return minimum
+	}
+	return duration
 }

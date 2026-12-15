@@ -37,7 +37,7 @@ Optional settings:
 - `HSOJ_CACHE_GIB`: cache quota (default `4`).
 - `HSOJ_WORKERS`: concurrent worker loops (default max(1, CPU count minus one), capped at 32 and further limited by available memory in native mode).
 - `HSOJ_NODE_ID`: optional stable node identity. When unset, `.node-id` in the private work directory stores it.
-- `HSOJ_IDLE_SECONDS`: idle duration before `--drain` exits (default `30`).
+- `HSOJ_IDLE_SECONDS`: idle duration before `--drain` exits. It defaults to 7200 seconds and shorter values use the same minimum. The idle timer resets after each job. `--once` and `--check` do not wait for this timeout.
 - `HSOJ_POLL_INTERVAL_MS`: idle poll interval (default `2000`).
 - `HSOJ_BWRAP`: Bubblewrap executable (default `bwrap`).
 - `HSOJ_CGROUP_ROOT`: delegated cgroup v2 root; auto-detected if omitted.

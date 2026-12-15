@@ -2,7 +2,7 @@
 
 HsOJ 站点仍由 Cloudflare Worker 提供服务。本机默认使用原生 launcher，在当前已授权会话中按需启动，不要求个人服务器，也不会自动启动或跨会话持久运行。使用 Debian x86_64、GCC/G++、util-linux `unshare` 和 `libseccomp.so.2`。Go 1.22+ 可直接使用，否则 launcher 下载 Go 1.24.6 并在解包前验证 SHA-256。创建私有工作目录时使用绝对路径和 700 权限，例如 `mkdir -m 700 /path/to/private-work`；不需要在 `/tmp` 准备目录。
 
-默认 worker 数为 max(1, CPU 数减一)，最多 32；原生模式还会按可用内存进一步限制。可用 `HSOJ_WORKERS` 覆盖。`HSOJ_NODE_ID` 可指定节点身份；未设置时，私有工作目录中的 `.node-id` 会持久保存稳定身份。`HSOJ_IDLE_SECONDS` 控制 `--drain` 空闲退出时间，默认 30 秒。每个节点的 4 GiB LRU 缓存由该节点的 worker 共享。`X-HsOJ-Node-Id` 是节点身份标识，不是秘密。认证仍使用共享节点认证配置。多个节点必须使用不同工作目录。
+默认 worker 数为 max(1, CPU 数减一)，最多 32；原生模式还会按可用内存进一步限制。可用 `HSOJ_WORKERS` 覆盖。`HSOJ_NODE_ID` 可指定节点身份；未设置时，私有工作目录中的 `.node-id` 会持久保存稳定身份。`HSOJ_IDLE_SECONDS` 控制 `--drain` 空闲退出时间，默认且最少 7200 秒。每完成任务后空闲计时重新开始。`--once` 和 `--check` 不会等待空闲超时。每个节点的 4 GiB LRU 缓存由该节点的 worker 共享。`X-HsOJ-Node-Id` 是节点身份标识，不是秘密。认证仍使用共享节点认证配置。多个节点必须使用不同工作目录。
 
 原生隔离使用 PID、网络和挂载 user namespaces、seccomp 与资源限制。CPU 时间由 `wait4` 统计，并配有 wall time 安全限制。`RLIMIT_AS` 限制虚拟地址空间，不等同于 cgroup RSS；对异常的 GCC `std::bad_alloc`，MLE 判定属于尽力处理。
 

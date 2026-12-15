@@ -42,7 +42,7 @@ npm run test:frontend
 
 The native Go worker in `judger/` handles C++11/14/17/20/23 profiles, grouped scoring, leased chunk downloads, and a per-node 4 GiB LRU cache. Output-only problems remain server-judged. On the current Debian x86_64 machine, use the native on-demand launcher by default. It needs GCC/G++, util-linux `unshare`, and `libseccomp.so.2`; it uses Go 1.22+ when available or bootstraps a checksum-verified Go 1.24.6 archive.
 
-See [judger/README.md](judger/README.md) for production service deployment and [judger/ondemand/README.md](judger/ondemand/README.md) for temporary native operation. Worker count defaults to max(1, CPU count minus one), capped at 32 and further limited by available memory in native mode. `HSOJ_NODE_ID` sets the node identity; otherwise a stable identity is stored in `.node-id` under the private work directory. `HSOJ_IDLE_SECONDS` defaults to 30 seconds for `--drain`. Go unit tests can be run with:
+See [judger/README.md](judger/README.md) for production service deployment and [judger/ondemand/README.md](judger/ondemand/README.md) for temporary native operation. Worker count defaults to max(1, CPU count minus one), capped at 32 and further limited by available memory in native mode. `HSOJ_NODE_ID` sets the node identity; otherwise a stable identity is stored in `.node-id` under the private work directory. `HSOJ_IDLE_SECONDS` defaults to 7200 seconds for `--drain`. Shorter values use the same two-hour minimum. Go unit tests can be run with:
 
 ```sh
 cd judger
