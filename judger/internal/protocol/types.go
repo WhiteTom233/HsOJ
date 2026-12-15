@@ -92,6 +92,14 @@ type Capabilities struct {
 type PollRequest struct {
 	ProtocolVersion int          `json:"protocolVersion"`
 	Capabilities    Capabilities `json:"capabilities"`
+	Machine         Machine      `json:"machine"`
+}
+
+type Machine struct {
+	Workers   int    `json:"workers"`
+	CPUCores  int    `json:"cpuCores"`
+	CPUModel  string `json:"cpuModel,omitempty"`
+	MemoryMiB int    `json:"memoryMiB"`
 }
 
 func SupportedProfiles() []Profile {

@@ -117,7 +117,9 @@ const links = [
       <RouterView />
     </main>
     <footer class="site-footer">
-      <span class="footer-brand">HsOJ</span><span>程序设计练习与评测</span>
+      <span class="footer-brand">HsOJ</span><span>程序设计练习与评测</span
+      ><span class="footer-separator">·</span
+      ><RouterLink to="/judge-status">评测机状态</RouterLink>
     </footer>
   </div>
 </template>
@@ -288,7 +290,17 @@ const links = [
   color: var(--primary);
   font-weight: 750;
 }
-:global(:root[data-theme='dark']) .brand {
+.site-footer a {
+  color: var(--muted);
+  text-decoration: none;
+}
+.site-footer a:hover {
+  color: var(--primary);
+}
+.footer-separator {
+  color: var(--border);
+}
+:root[data-theme='dark'] .brand {
   color: #f1f6ff;
 }
 @media (max-width: 860px) {

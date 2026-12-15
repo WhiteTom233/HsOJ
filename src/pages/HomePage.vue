@@ -28,15 +28,11 @@ type Submission = {
   createdAt?: string
   language?: string
 }
-type Health = {
-  native?: { online?: boolean; queued?: number; running?: number }
-}
 const query = ref('')
 const submittedQuery = ref('')
 const problems = ref<Problem[]>([])
 const discussions = ref<Discussion[]>([])
 const submissions = ref<Submission[]>([])
-const health = ref<Health | null>(null)
 const loading = ref(true)
 const errors = ref<string[]>([])
 const searching = ref(false)
@@ -133,7 +129,6 @@ onMounted(async () => {
     getJson<{ submissions?: Submission[] }>(
       '/api/submissions?offset=0&limit=4',
     ),
-    getJson<Health>('/api/health'),
     loadProblems(),
   ])
   if (results[0].status === 'fulfilled')
@@ -142,8 +137,6 @@ onMounted(async () => {
   if (results[1].status === 'fulfilled')
     submissions.value = results[1].value.submissions || []
   else errors.value.push('评测记录暂时无法加载。')
-  if (results[2].status === 'fulfilled') health.value = results[2].value
-  else errors.value.push('评测节点状态暂时无法加载。')
   loading.value = false
 })
 </script>
@@ -303,7 +296,9 @@ onMounted(async () => {
                 </th>
                 <td>
                   <span class="tag type-tag">{{ kindLabel(problem) }}</span>
-                  <span v-if="distinctTag(problem)" class="tag">{{ distinctTag(problem) }}</span>
+                  <span v-if="distinctTag(problem)" class="tag">{{
+                    distinctTag(problem)
+                  }}</span>
                 </td>
                 <td class="limits">
                   {{ problem.limits?.timeMs ?? '—' }} ms ·
@@ -368,24 +363,6 @@ onMounted(async () => {
           <div class="panel-heading">
             <div>
               <h2>最近提交</h2>
-              <p
-                class="judge-state"
-                :class="health?.native?.online ? 'is-online' : 'is-offline'"
-              >
-                <span
-                  class="status-dot"
-                  :class="health?.native?.online ? 'accepted' : 'failed'"
-                />{{
-                  health?.native?.online
-                    ? '评测节点在线'
-                    : health
-                      ? '评测节点离线'
-                      : '评测状态未知'
-                }}<template v-if="health?.native">
-                  · 等待 {{ health.native.queued ?? 0 }} · 运行
-                  {{ health.native.running ?? 0 }}</template
-                >
-              </p>
             </div>
             <RouterLink class="text-link" to="/submissions"
               >全部记录</RouterLink
@@ -785,24 +762,6 @@ onMounted(async () => {
 .banner-label,
 .eyebrow {
   display: none;
-}
-.judge-state {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 6px 0 0;
-  color: var(--muted);
-  font-size: 12px;
-}
-.judge-state .status-dot {
-  width: 7px;
-  height: 7px;
-}
-.judge-state.is-online {
-  color: #128256;
-}
-.judge-state.is-offline {
-  color: #c54747;
 }
 @media (max-width: 900px) {
   .dashboard-grid {

@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { loadSession, viewer } from '../sites/session'
 import ProblemMarkdownView from '../components/ProblemMarkdownView.vue'
+import InlineProblemSubmit from '../components/InlineProblemSubmit.vue'
 type Problem = {
   id: string
   kind: string
@@ -16,34 +17,34 @@ type Problem = {
   canEdit?: boolean
   revision?: number
 }
-type Health = { native?: { online: boolean; queued: number; running: number } }
 const route = useRoute(),
   problem = ref<Problem | null>(null),
-  health = ref<Health | null>(null),
   error = ref(''),
   loading = ref(true)
 const actionError = ref('')
 const deleting = ref(false)
 const isOwner = computed(() => viewer.value?.isOwner === true)
 const slug = computed(() => String(route.params.slug || ''))
+let loadGeneration = 0
 async function load() {
+  const generation = ++loadGeneration
+  const requestedSlug = slug.value
   loading.value = true
   error.value = ''
   try {
-    const [r, h] = await Promise.all([
-      fetch(`/api/problems/${encodeURIComponent(slug.value)}`, {
-        credentials: 'same-origin',
-      }),
-      fetch('/api/health', { credentials: 'same-origin' }),
-    ])
+    problem.value = null
+    const r = await fetch(
+      `/api/problems/${encodeURIComponent(requestedSlug)}`,
+      { credentials: 'same-origin' },
+    )
     const b = await r.json()
+    if (generation !== loadGeneration) return
     if (!r.ok) throw Error(b?.error?.message || `请求失败 (${r.status})`)
     problem.value = b.problem
-    health.value = h.ok ? await h.json() : null
   } catch (e) {
-    error.value = (e as Error).message
+    if (generation === loadGeneration) error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (generation === loadGeneration) loading.value = false
   }
 }
 async function removeProblem() {
@@ -94,13 +95,11 @@ watch(slug, () => void load())
           <small>{{ problem.slug }}</small>
           <h1>{{ problem.title }}</h1>
         </div>
-        <RouterLink
+        <InlineProblemSubmit
           v-if="problem.hasTestdata !== false"
-          class="primary"
-          :to="`/problems/${encodeURIComponent(problem.slug)}/submit`"
-          >提交评测</RouterLink
-        >
-        <div class="page-actions">
+          :problem="problem"
+        />
+        <div v-if="problem.canEdit || isOwner" class="page-actions">
           <RouterLink
             v-if="problem.canEdit"
             class="secondary"
@@ -136,17 +135,7 @@ watch(slug, () => void load())
         此题尚未配置测试数据，暂不可提交评测。
       </p>
       <ProblemMarkdownView :source="problem.statement" />
-      <aside class="native-status">
-        <b>{{
-          health?.native?.online
-            ? 'HsOJ G++ 节点在线'
-            : 'HsOJ G++ 节点状态未知或离线'
-        }}</b><span
-          >队列 {{ health?.native?.queued ?? '—' }} 等待 ·
-          {{ health?.native?.running ?? '—' }} 运行</span
-        >
-      </aside></template
-    >
+    </template>
   </section>
 </template>
 <style scoped>
@@ -164,9 +153,16 @@ watch(slug, () => void load())
 }
 .detail-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+}
+.detail-header > div:first-child {
+  min-width: 0;
+}
+.detail-header h1 {
+  overflow-wrap: anywhere;
 }
 .page-actions {
   display: flex;
@@ -199,18 +195,11 @@ watch(slug, () => void load())
   background: var(--surface-muted, #eee);
   padding: 2px 8px;
 }
-.native-status {
-  display: flex;
-  gap: 14px;
-  align-items: center;
-  padding: 14px;
-  background: var(--surface-muted);
-  border-radius: 8px;
-}
-.native-status span {
-  color: var(--muted);
-}
 @media (max-width: 600px) {
+  .problem-detail {
+    padding-right: 0;
+    padding-left: 0;
+  }
   .detail-header {
     align-items: flex-start;
     flex-direction: column;

@@ -657,7 +657,7 @@ onBeforeUnmount(() => {
   padding: 4px 6px;
   border: 0;
   border-radius: 5px;
-  color: var(--text-muted);
+  color: var(--muted);
   background: transparent;
   cursor: pointer;
 }
@@ -671,7 +671,7 @@ onBeforeUnmount(() => {
   cursor: progress;
 }
 .file-manager-separator {
-  color: var(--text-muted);
+  color: var(--muted);
 }
 .file-manager-table {
   position: relative;
@@ -697,7 +697,7 @@ onBeforeUnmount(() => {
   top: 0;
   z-index: 1;
   min-height: 34px;
-  color: var(--text-muted);
+  color: var(--muted);
   background: var(--surface);
   font-size: 12px;
   font-weight: 600;
@@ -713,7 +713,7 @@ onBeforeUnmount(() => {
   padding: 0 4px;
   border: 0;
   border-radius: 4px;
-  color: var(--text-muted);
+  color: var(--muted);
   background: transparent;
   cursor: pointer;
 }

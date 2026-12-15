@@ -674,9 +674,10 @@ test('native asset protocol leases test chunks and recomputes group scores on th
     leaseToken: job.leaseToken,
     result: {
       verdict: 'WA', score: 0,
+      groups: [{ name: 'untrusted', score: 999 }],
       cases: [
-        { verdict: 'AC', timeMs: 1, memoryKb: 1024 },
-        { verdict: 'WA', timeMs: 2, memoryKb: 2048 },
+        { verdict: 'AC', timeMs: 1, memoryKb: 1024, input: 'secret input', output: 'secret output', artifact: 'private' },
+        { verdict: 'WA', timeMs: 2, memoryKb: 2048, input: 'secret input', output: 'secret output', artifact: 'private' },
       ],
     },
   })
@@ -689,8 +690,15 @@ test('native asset protocol leases test chunks and recomputes group scores on th
   assert.equal(result.verdict, 'WA')
   assert.equal(result.cases[0].memoryKb, 1024)
   assert.equal(result.cases[1].memoryKb, 2048)
+  assert.deepEqual(result.groups, [{ name: 'Partial score', score: 50, maxScore: 100, count: 2 }])
+  assert.equal(JSON.stringify(result).includes('secret input'), false)
+  assert.equal(JSON.stringify(result).includes('secret output'), false)
+  assert.equal(JSON.stringify(result).includes('private'), false)
+  assert.equal(JSON.stringify(result).includes('untrusted'), false)
   const detail = await call('/api/submissions/' + submissionId, { user: 'asset-worker-runner' })
   assert.equal(detail.data.submission.result.cases[0].memoryKb, 1024)
+  assert.deepEqual(detail.data.submission.result.groups, result.groups)
+  assert.equal(JSON.stringify(detail.data.submission.result).includes('secret input'), false)
 })
 
 test('native claim expands large chunk-backed cases into plain JSON tests', async () => {
@@ -729,14 +737,17 @@ test('native claim expands large chunk-backed cases into plain JSON tests', asyn
 })
 
 test('native nodes heartbeat independently and health aggregates online nodes', async () => {
-  const nodeTokenFor = async (nodeId) => {
+  const nodeTokenFor = async (nodeId, body = {}) => {
     const response = await worker.fetch(request('/api/native/heartbeat', {
-      method: 'POST', body: {},
+      method: 'POST', body,
       headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': nodeId },
     }), env)
     return response
   }
-  const [one, two] = await Promise.all([nodeTokenFor('node-one'), nodeTokenFor('node-two')])
+  const [one, two] = await Promise.all([
+    nodeTokenFor('node-one', { machine: { workers: 4, cpuCores: 8, cpuModel: 'Example CPU', memoryMiB: 16384, input: 'private input', output: 'private output', hostname: 'secret-host' } }),
+    nodeTokenFor('node-two', { machine: { workers: -1, cpuCores: 'many', cpuModel: 'x'.repeat(300), memoryMiB: 1e100 } }),
+  ])
   assert.equal(one.status, 200)
   const malformed = await worker.fetch(request('/api/native/heartbeat', { method: 'POST', body: {}, headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': '../bad' } }), env)
   assert.equal(malformed.status, 400)
@@ -744,8 +755,33 @@ test('native nodes heartbeat independently and health aggregates online nodes', 
   const health = await call('/api/health')
   assert.equal(health.response.status, 200)
   assert.ok(health.data.native.onlineNodes >= 2, JSON.stringify(health.data.native))
+  const publicHealth = await worker.fetch(request('/api/health'), env)
+  assert.equal(publicHealth.status, 200)
+  const nodes = (await publicHealth.json()).native.nodes
+  assert.ok(Array.isArray(nodes))
+  const first = nodes.find((node) => node.id === 'native-id-node-one')
+  const second = nodes.find((node) => node.id === 'native-id-node-two')
+  assert.deepEqual({ workers: first.workers, cpuCores: first.cpuCores, cpuModel: first.cpuModel, memoryMiB: first.memoryMiB }, { workers: 4, cpuCores: 8, cpuModel: 'Example CPU', memoryMiB: 16384 })
+  assert.equal(second.workers, null)
+  assert.equal(second.cpuCores, null)
+  assert.equal(second.memoryMiB, null)
+  assert.equal(second.cpuModel.length, 120)
+  assert.ok(Number.isFinite(first.lastSeenAt))
+  assert.equal(first.running, 0)
+  const stored = db.prepare('SELECT machine_json FROM nodes WHERE id=?').get('native-id-node-one').machine_json
+  assert.equal(stored.includes('private input'), false)
+  assert.equal(stored.includes('private output'), false)
+  assert.equal(stored.includes('secret-host'), false)
+  db.prepare('UPDATE nodes SET last_seen_at=? WHERE id=?').run(Date.now() - 91_000, 'native-id-node-two')
+  const expired = (await call('/api/health')).data.native
+  assert.equal(expired.nodes.some((node) => node.id === 'native-id-node-two'), false)
+  assert.equal(expired.onlineNodes, health.data.native.onlineNodes - 1)
+  assert.equal(expired.onlineNodes, expired.nodes.length)
   db.prepare('UPDATE nodes SET revoked_at=? WHERE id=?').run(Date.now(), 'native-id-node-one')
   assert.equal((await nodeTokenFor('node-one')).status, 403)
+  const revokedHealth = (await call('/api/health')).data.native
+  assert.equal(revokedHealth.nodes.some((node) => node.id === 'native-id-node-one'), false)
+  assert.equal(revokedHealth.onlineNodes, revokedHealth.nodes.length)
   assert.equal((await nodeTokenFor('node-two')).status, 200)
 })
 
@@ -769,6 +805,8 @@ test('parallel native nodes receive distinct jobs and leases stay node-bound', a
   assert.deepEqual(new Set([j1.id, j2.id]), new Set([id1, id2]))
   assert.equal(j1.attempt, 1)
   assert.equal(j2.attempt, 1)
+  const runningHealth = (await call('/api/health')).data.native
+  assert.deepEqual(runningHealth.nodes.filter((node) => node.id === 'native-id-claim-one' || node.id === 'native-id-claim-two').map((node) => node.running).sort(), [1, 1])
   const callNode = (nodeId, route, body) => call(`/api/native/${route}`, { method: 'POST', body, headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': nodeId } })
   assert.equal((await callNode('claim-one', 'heartbeat', { id: j2.id, leaseToken: j2.leaseToken })).response.status, 409)
   const result = { verdict: 'AC', score: 100, cases: j1.tests.map(() => ({ verdict: 'AC', timeMs: 1 })) }

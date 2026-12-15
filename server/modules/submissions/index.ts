@@ -2,7 +2,10 @@ import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
 import { optimizations, standards } from '../../../shared/contracts/compiler'
 import { MAX_SOURCE_BYTES } from '../../../shared/contracts/limits'
-import { readTestdata, scoreTestdata } from '../../../shared/contracts/testdata'
+import {
+  readTestdata,
+  scoreTestdataWithGroups,
+} from '../../../shared/contracts/testdata'
 import { getActor } from '../auth/routes'
 import { matchesChunkedText } from '../problems/read-data'
 
@@ -17,6 +20,32 @@ const safeResult = (text: unknown) => {
       ...(typeof raw.verdict === 'string' ? { verdict: raw.verdict } : {}),
       ...(Number.isFinite(Number(raw.score))
         ? { score: Number(raw.score) }
+        : {}),
+      ...(Array.isArray(raw.groups)
+        ? {
+            groups: raw.groups
+              .slice(0, 100)
+              .flatMap((g: Record<string, unknown>) =>
+                g &&
+                typeof g.name === 'string' &&
+                g.name.length <= 120 &&
+                Number.isFinite(g.score) &&
+                Number(g.score) >= 0 &&
+                Number.isFinite(g.maxScore) &&
+                Number(g.maxScore) >= 0 &&
+                Number.isSafeInteger(g.count) &&
+                Number(g.count) >= 0
+                  ? [
+                      {
+                        name: g.name,
+                        score: Number(g.score),
+                        maxScore: Number(g.maxScore),
+                        count: Number(g.count),
+                      },
+                    ]
+                  : [],
+              ),
+          }
         : {}),
       cases: Array.isArray(raw.cases)
         ? raw.cases.slice(0, 500).map((item: Record<string, unknown>) => ({
@@ -138,6 +167,7 @@ async function replayPractice(
 type OutputResult = {
   verdict: string
   score: number
+  groups?: ReturnType<typeof scoreTestdataWithGroups>['summaries']
   cases: { verdict: string }[]
 }
 
@@ -180,13 +210,14 @@ async function judgeOutput(
             : 'WA',
       })
     }
-    const score = scoreTestdata(
+    const scored = scoreTestdataWithGroups(
       doc,
       judged.map((item) => item.verdict === 'AC'),
-    ).score
+    )
     return {
-      verdict: score === 100 ? 'AC' : 'WA',
-      score,
+      verdict: scored.score === 100 ? 'AC' : 'WA',
+      score: scored.score,
+      groups: scored.summaries,
       cases: judged,
     }
   } catch {

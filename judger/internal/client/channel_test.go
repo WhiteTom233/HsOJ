@@ -19,6 +19,7 @@ func TestChannelPollHeartbeatAndFetchChunk(t *testing.T) {
 	defer guest.Close()
 	defer host.Close()
 	client := NewChannel(guest)
+	client.SetMachine(protocol.Machine{Workers: 3, CPUCores: 7, CPUModel: "test CPU", MemoryMiB: 4096})
 	chunk := []byte("test case payload")
 	digest := sha256.Sum256(chunk)
 	requests := make(chan channelRequest, 3)
@@ -84,8 +85,20 @@ func TestChannelPollHeartbeatAndFetchChunk(t *testing.T) {
 	if gotRequests[0].Path != "/api/native/poll" || len(gotRequests[0].Body) == 0 {
 		t.Errorf("poll frame = %+v", gotRequests[0])
 	}
+	var pollBody struct {
+		Machine protocol.Machine `json:"machine"`
+	}
+	if err := json.Unmarshal(gotRequests[0].Body, &pollBody); err != nil || pollBody.Machine.Workers != 3 || pollBody.Machine.CPUCores != 7 || pollBody.Machine.CPUModel != "test CPU" || pollBody.Machine.MemoryMiB != 4096 {
+		t.Errorf("poll machine = %+v, err=%v", pollBody.Machine, err)
+	}
 	if gotRequests[1].Path != "/api/native/heartbeat" || gotRequests[1].Job != "" || gotRequests[1].Lease != "" || len(gotRequests[1].Body) == 0 {
 		t.Errorf("heartbeat frame = %+v", gotRequests[1])
+	}
+	var heartbeatBody struct {
+		Machine protocol.Machine `json:"machine"`
+	}
+	if err := json.Unmarshal(gotRequests[1].Body, &heartbeatBody); err != nil || heartbeatBody.Machine.Workers != 3 || heartbeatBody.Machine.CPUCores != 7 || heartbeatBody.Machine.CPUModel != "test CPU" || heartbeatBody.Machine.MemoryMiB != 4096 {
+		t.Errorf("heartbeat machine = %+v, err=%v", heartbeatBody.Machine, err)
 	}
 	if gotRequests[2].Path != "/api/native/chunks/chunk_123" || gotRequests[2].Job != job.ID || gotRequests[2].Lease != job.LeaseToken || len(gotRequests[2].Body) != 0 {
 		t.Errorf("chunk frame = %+v", gotRequests[2])

@@ -6,7 +6,6 @@ const AppLayout = () => import('../layouts/AppLayout.vue')
 const HomePage = () => import('../pages/HomePage.vue')
 const ProblemsPage = () => import('../pages/ProblemsPage.vue')
 const ProblemDetailPage = () => import('../pages/ProblemDetailPage.vue')
-const ProblemSubmitPage = () => import('../pages/ProblemSubmitPage.vue')
 const ProblemEditPage = () => import('../pages/ProblemEditPage.vue')
 const SubmissionsPage = () => import('../pages/SubmissionsPage.vue')
 const SubmissionDetailPage = () => import('../pages/SubmissionDetailPage.vue')
@@ -34,14 +33,14 @@ const routes: RouteRecordRaw[] = [
       { path: 'home', component: HomePage, meta: { title: '首页' } },
       { path: 'problems', component: ProblemsPage, meta: { title: '题库' } },
       {
+        path: 'judge-status',
+        component: () => import('../pages/JudgeStatusPage.vue'),
+        meta: { title: '评测机状态' },
+      },
+      {
         path: 'problems/new',
         component: ProblemEditPage,
         meta: { title: '新建题目', private: true },
-      },
-      {
-        path: 'problems/:slug/submit',
-        component: ProblemSubmitPage,
-        meta: { title: '提交代码', private: true },
       },
       {
         path: 'problems/:slug/edit',

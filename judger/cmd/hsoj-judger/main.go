@@ -16,6 +16,7 @@ import (
 
 	"github.com/WhiteTom233/HsOJ/judger/internal/client"
 	"github.com/WhiteTom233/HsOJ/judger/internal/judge"
+	"github.com/WhiteTom233/HsOJ/judger/internal/protocol"
 	"github.com/WhiteTom233/HsOJ/judger/internal/sandbox"
 	"github.com/WhiteTom233/HsOJ/judger/internal/worker"
 )
@@ -78,6 +79,12 @@ func main() {
 	if workers < 1 || workers > 32 {
 		log.Fatal("HSOJ_WORKERS must be between 1 and 32")
 	}
+	if *channelMode {
+		workers = 1
+	}
+	if *onceMode {
+		workers = 1
+	}
 	if _, err := exec.LookPath("g++"); err != nil {
 		log.Fatalf("g++ is required: %v", err)
 	}
@@ -98,6 +105,7 @@ func main() {
 	if err != nil {
 		log.Fatal("client initialization failed")
 	}
+	api.SetMachine(machineStats(workers))
 	runner, err := sandbox.New(sandbox.Config{Bwrap: bwrap, CgroupRoot: cgroupRoot, NativeGuard: os.Getenv("HSOJ_NATIVE_GUARD")})
 	if err != nil {
 		log.Fatal(err)
@@ -216,6 +224,56 @@ func memAvailableMiB() (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func machineStats(workers int) protocol.Machine {
+	m := protocol.Machine{Workers: workers, CPUCores: runtime.NumCPU()}
+	if b, err := os.ReadFile("/proc/cpuinfo"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			parts := strings.SplitN(line, ":", 2)
+			if len(parts) == 2 && (strings.TrimSpace(parts[0]) == "model name" || strings.TrimSpace(parts[0]) == "Hardware") {
+				v := strings.Map(func(r rune) rune {
+					if r < 32 || r == 127 {
+						return -1
+					}
+					return r
+				}, strings.TrimSpace(parts[1]))
+				if len(v) > 80 {
+					v = v[:80]
+				}
+				m.CPUModel = v
+				break
+			}
+		}
+	}
+	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 3 && f[0] == "MemTotal:" {
+				if n, e := strconv.Atoi(f[1]); e == nil {
+					m.MemoryMiB = n / 1024
+				}
+				break
+			}
+		}
+	}
+	for _, path := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
+		if b, err := os.ReadFile(path); err == nil {
+			value := strings.TrimSpace(string(b))
+			if value == "" || value == "max" {
+				continue
+			}
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err == nil && n > 0 {
+				limit := int(n / 1024 / 1024)
+				if m.MemoryMiB == 0 || limit < m.MemoryMiB {
+					m.MemoryMiB = limit
+				}
+				break
+			}
+		}
+	}
+	return m
 }
 
 func drainIdleDuration(value string) time.Duration {

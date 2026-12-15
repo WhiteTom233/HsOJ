@@ -6,6 +6,7 @@ import {
   isTestdataPath,
   readTestdata,
   scoreTestdata,
+  scoreTestdataWithGroups,
   validateTestdata,
 } from '../../shared/contracts/testdata'
 
@@ -140,6 +141,49 @@ describe('testdata contract', () => {
     expect(scoreTestdata(doc, [true, true, true])).toEqual({
       score: 100,
       groups: [true, true],
+    })
+  })
+
+  it('returns safe group summaries with awarded scores and actual case counts', () => {
+    const doc = {
+      files: [],
+      groups: [
+        {
+          id: 'sum',
+          name: '基础',
+          score: 40,
+          mode: 'sum' as const,
+          dependsOn: [],
+          cases: [
+            { input: 'a.in', output: 'a.out' },
+            { input: 'b.in', output: 'b.out' },
+          ],
+        },
+        {
+          id: 'min',
+          name: '进阶',
+          score: 60,
+          mode: 'min' as const,
+          dependsOn: ['sum'],
+          cases: [
+            { input: 'c.in', output: 'c.out' },
+            { input: 'd.in', output: 'd.out' },
+          ],
+        },
+      ],
+      subtasks: true,
+    }
+    expect(scoreTestdataWithGroups(doc, [true, false, true, true])).toEqual({
+      score: 20,
+      groups: [true, false],
+      summaries: [
+        { name: '基础', score: 20, maxScore: 40, count: 2 },
+        { name: '进阶', score: 0, maxScore: 60, count: 2 },
+      ],
+    })
+    expect(scoreTestdata(doc, [true, false, true, true])).toEqual({
+      score: 20,
+      groups: [true, false],
     })
   })
 

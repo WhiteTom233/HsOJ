@@ -1,6 +1,6 @@
 import type { Env } from '../../core/types'
 import { body, digest, fail, json } from '../../core/http'
-import { readTestdata, scoreTestdata, type Testdata } from '../../../shared/contracts/testdata'
+import { readTestdata, scoreTestdataWithGroups, type Testdata } from '../../../shared/contracts/testdata'
 import { streamJobJson, streamJobManifest } from '../problems/read-data'
 
 const LEASE_MS = 10 * 60_000
@@ -32,6 +32,7 @@ type JudgeResult = {
   verdict: Verdict
   score: number
   cases: CaseResult[]
+  groups?: Array<{ name: string; score: number; maxScore: number; count: number }>
   message?: string
 }
 type TestCase = { input: string; expected: string; timeMs?: number; memoryMb?: number }
@@ -59,13 +60,42 @@ async function authorized(req: Request, env: Env): Promise<boolean> {
   return (await digest(token)) === expected
 }
 
-async function touchNode(db: Env['DB'], id: string, tokenHash: string): Promise<number> {
+type MachineStats = {
+  workers: number | null
+  cpuCores: number | null
+  cpuModel: string | null
+  memoryMiB: number | null
+}
+function machineStats(value: unknown): MachineStats | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  const numeric = (x: unknown, max: number) =>
+    typeof x === 'number' && Number.isSafeInteger(x) && x > 0 && x <= max
+      ? x
+      : null
+  const cpuModel =
+    typeof v.cpuModel === 'string' && v.cpuModel.trim().length > 0
+      ? v.cpuModel.trim().slice(0, 120)
+      : null
+  return {
+    workers: numeric(v.workers, 256),
+    cpuCores: numeric(v.cpuCores, 4096),
+    cpuModel,
+    memoryMiB: numeric(v.memoryMiB, 16 * 1024 * 1024),
+  }
+}
+async function touchNode(
+  db: Env['DB'],
+  id: string,
+  tokenHash: string,
+  stats?: MachineStats | null,
+): Promise<number> {
   const stamp = Date.now()
   await db
     .prepare(
-      "INSERT INTO nodes(id,name,token_hash,languages_json,created_by,created_at,last_seen_at,revoked_at) VALUES(?,'HsOJ native worker',?,'[\"cpp-native\"]','system',?,?,NULL) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,last_seen_at=excluded.last_seen_at",
+      "INSERT INTO nodes(id,name,token_hash,languages_json,created_by,created_at,last_seen_at,revoked_at,machine_json) VALUES(?,'HsOJ native worker',?,'[\"cpp-native\"]','system',?,?,NULL,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,last_seen_at=excluded.last_seen_at,machine_json=COALESCE(excluded.machine_json,nodes.machine_json)",
     )
-    .bind(id, tokenHash, stampIso(), stamp)
+    .bind(id, tokenHash, stampIso(), stamp, stats ? encode(stats) : null)
     .run()
   return stamp
 }
@@ -94,14 +124,24 @@ export async function nativeHealth(db: Env['DB']): Promise<{
   onlineNodes: number
   queued: number
   running: number
+  nodes: Array<{
+    id: string
+    workers: number | null
+    cpuCores: number | null
+    cpuModel: string | null
+    memoryMiB: number | null
+    running: number
+    lastSeenAt: number
+  }>
 }> {
   await expireLeases(db)
-  const [node, queued, running] = await Promise.all([
+  const cutoff = Date.now() - 90_000
+  const [node, queued, rows, runningByNode] = await Promise.all([
     db
       .prepare(
-        'SELECT MAX(last_seen_at) AS last_seen_at, SUM(CASE WHEN last_seen_at>? THEN 1 ELSE 0 END) AS online_nodes FROM nodes WHERE (id=? OR id LIKE ?) AND revoked_at IS NULL',
+        'SELECT MAX(last_seen_at) AS last_seen_at FROM nodes WHERE (id=? OR id LIKE ?) AND revoked_at IS NULL',
       )
-      .bind(Date.now() - 90_000, LEGACY_NODE_ID, 'native-id-%')
+      .bind(LEGACY_NODE_ID, 'native-id-%')
       .first<{ last_seen_at?: unknown }>(),
     db
       .prepare(
@@ -116,25 +156,62 @@ export async function nativeHealth(db: Env['DB']): Promise<{
       .first<{ n?: unknown }>(),
     db
       .prepare(
-        `SELECT COUNT(*) AS n FROM submissions s
-         JOIN problems p ON p.id=s.problem_id
-         WHERE s.language='cpp-native' AND s.status='running'
-           AND s.user_id!='__native_verify__'
-           AND (s.scope='practice' AND s.batch_id IS NULL OR
-             s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
-               SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))`,
+        'SELECT id,last_seen_at,machine_json FROM nodes WHERE (id=? OR id LIKE ?) AND revoked_at IS NULL AND last_seen_at>? ORDER BY id',
       )
-      .first<{ n?: unknown }>(),
+      .bind(LEGACY_NODE_ID, 'native-id-%', cutoff)
+      .all<Record<string, unknown>>(),
+    db
+      .prepare(
+        `SELECT s.node_id,COUNT(*) AS n FROM submissions s JOIN problems p ON p.id=s.problem_id
+      WHERE s.language='cpp-native' AND s.status='running' AND s.user_id!='__native_verify__'
+      AND (s.scope='practice' AND s.batch_id IS NULL OR s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))
+      GROUP BY s.node_id`,
+      )
+      .all<Record<string, unknown>>(),
   ])
   const seen = Number(node?.last_seen_at)
   const lastSeenAt = Number.isFinite(seen) && seen > 0 ? seen : null
-  const onlineNodes = Number((node as { online_nodes?: unknown } | null)?.online_nodes) || 0
+  const nodeRows = rows.results || []
+  const onlineNodes = nodeRows.length
+  const runningCounts = new Map(
+    (runningByNode.results || []).map((row) => [
+      String(row.node_id),
+      count({ n: row.n }),
+    ]),
+  )
+  const runningTotal = [...runningCounts.values()].reduce(
+    (sum, n) => sum + n,
+    0,
+  )
   return {
     online: onlineNodes > 0,
     onlineNodes,
     lastSeenAt,
     queued: count(queued),
-    running: count(running),
+    running: runningTotal,
+    nodes: nodeRows.map((r) => {
+      let stats: MachineStats | null = null
+      try {
+        stats = machineStats(JSON.parse(String(r.machine_json || 'null')))
+      } catch {
+        /* legacy or malformed stats */
+      }
+      const cpuModel =
+        stats?.cpuModel
+          ?.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || null
+      return {
+        id: String(r.id),
+        workers: stats?.workers ?? null,
+        cpuCores: stats?.cpuCores ?? null,
+        cpuModel,
+        memoryMiB: stats?.memoryMiB ?? null,
+        running: runningCounts.get(String(r.id)) ?? 0,
+        lastSeenAt: Number(r.last_seen_at) || 0,
+      }
+    }),
   }
 }
 
@@ -371,11 +448,12 @@ async function finish(
   } else {
     const expectedCases = testdata.groups.reduce((sum, group) => sum + group.cases.length, 0)
     if (clean.cases.length !== expectedCases) return 'invalid'
-    const scoring = scoreTestdata(testdata, clean.cases.map((item) => item.verdict === 'AC'))
+    const scoring = scoreTestdataWithGroups(testdata, clean.cases.map((item) => item.verdict === 'AC'))
     const firstFailure = clean.cases.find((item) => item.verdict !== 'AC')
     authoritative = {
       ...clean,
       score: scoring.score,
+      groups: scoring.summaries,
       verdict: firstFailure?.verdict ?? 'AC',
     }
   }
@@ -550,7 +628,7 @@ export async function handleJudge(
               supported.optimization,
         ),
       )
-      await touchNode(env.DB, id, tokenHash)
+      await touchNode(env.DB, id, tokenHash, machineStats(input.machine))
       const job = await claim(env.DB, env.BUCKET, acceptedProfiles, assetMode, id)
       if (job?.testdata) {
         const iterator = assetMode
@@ -588,7 +666,7 @@ export async function handleJudge(
           'invalid_lease',
           'Submission id and lease token are required together',
         )
-      await touchNode(env.DB, id, tokenHash)
+      await touchNode(env.DB, id, tokenHash, machineStats(input.machine))
       if (!hasLease) return json({ ok: true })
       const until = Date.now() + LEASE_MS
       const result = await env.DB.prepare(
@@ -615,7 +693,7 @@ export async function handleJudge(
       )
     const result = cleanResult(input.result)
     if (!result) return fail(400, 'invalid_result', 'Result is invalid')
-    await touchNode(env.DB, id, tokenHash)
+    await touchNode(env.DB, id, tokenHash, machineStats(input.machine))
     const finished = await finish(env, input.id, input.leaseToken, result, id)
     if (finished === 'invalid')
       return fail(400, 'invalid_result', 'Case results do not match the current test data')

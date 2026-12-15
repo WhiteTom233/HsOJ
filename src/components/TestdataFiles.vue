@@ -620,7 +620,7 @@ function onDrop(e: DragEvent) {
   gap: 5px;
   margin: 8px 0;
   padding: 8px;
-  border: 1px solid #e5e8eb;
+  border: 1px solid var(--border);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
@@ -634,11 +634,11 @@ function onDrop(e: DragEvent) {
   width: fit-content;
 }
 .files-pane {
-  border: 1px solid #d7dce2;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--surface);
   padding: 12px;
-  color: #263238;
+  color: var(--text);
 }
 .files-pane header,
 .editor > div {
@@ -652,11 +652,11 @@ function onDrop(e: DragEvent) {
 }
 .files-pane button,
 .button {
-  border: 1px solid #cbd2d9;
+  border: 1px solid var(--border);
   border-radius: 4px;
-  background: #fff;
+  background: var(--surface);
   padding: 5px 8px;
-  color: #263238;
+  color: var(--text);
   font: inherit;
   font-size: 13px;
   cursor: pointer;
@@ -670,7 +670,7 @@ function onDrop(e: DragEvent) {
   width: 100%;
   min-height: 190px;
   margin-top: 10px;
-  border-top: 1px solid #e5e8eb;
+  border-top: 1px solid var(--border);
 }
 .files-pane {
   min-width: 0;
@@ -682,8 +682,8 @@ function onDrop(e: DragEvent) {
 .drop-hint {
   padding: 12px;
   text-align: center;
-  background: #edf5ff;
-  border: 1px dashed #4685c4;
+  background: var(--primary-soft);
+  border: 1px dashed var(--primary);
 }
 .files-pane header button:disabled {
   opacity: 0.5;

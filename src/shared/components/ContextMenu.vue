@@ -119,10 +119,10 @@ onBeforeUnmount(() => {
   z-index: 300;
   min-width: 180px;
   padding: 4px;
-  border: 1px solid var(--border, #d8e0eb);
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--surface-raised, #fff);
-  color: var(--text, #172033);
+  background: var(--surface-raised, var(--surface));
+  color: var(--text);
   box-shadow: var(--shadow, 0 8px 24px rgba(0, 0, 0, 0.16));
   display: flex;
   flex-direction: column;
@@ -149,7 +149,7 @@ onBeforeUnmount(() => {
 }
 
 .context-menu__item:hover:not(:disabled) {
-  background: var(--surface-muted, #eef2f7);
+  background: var(--surface-muted);
 }
 
 .context-menu__item:disabled {

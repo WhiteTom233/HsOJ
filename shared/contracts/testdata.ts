@@ -432,11 +432,19 @@ export function flattenTestdata(
   )
 }
 
-export function scoreTestdata(
+export function scoreTestdataWithGroups(
   doc: Testdata,
   passed: boolean[],
-): { score: number; groups: boolean[] } {
-  const flat = doc.groups.flatMap((group) => group.cases.map(() => group.id))
+): {
+  score: number
+  groups: boolean[]
+  summaries: Array<{
+    name: string
+    score: number
+    maxScore: number
+    count: number
+  }>
+} {
   let offset = 0
   const results = new Map<string, boolean>()
   for (const group of doc.groups) {
@@ -464,10 +472,10 @@ export function scoreTestdata(
       (!doc.subtasks || unlocked(group.id)) &&
       (group.mode === 'sum' ? true : results.get(group.id) === true),
   )
-  const score = doc.groups.reduce((sum, group, index) => {
-    if (!groups[index]) return sum
+  const awards = doc.groups.map((group, index) => {
+    if (!groups[index]) return 0
     const count = group.cases.length
-    if (!count) return sum
+    if (!count) return 0
     const start = doc.groups
       .slice(0, index)
       .reduce((n, item) => n + item.cases.length, 0)
@@ -480,7 +488,22 @@ export function scoreTestdata(
           ? group.score
           : 0
         : Math.floor((group.score * countPassed) / count)
-    return sum + earned
-  }, 0)
-  return { score: Math.min(100, score), groups }
+    return earned
+  })
+  const score = awards.reduce((sum, earned) => sum + earned, 0)
+  const summaries = doc.groups.map((group, index) => ({
+    name: group.name,
+    score: awards[index],
+    maxScore: group.score,
+    count: group.cases.length,
+  }))
+  return { score: Math.min(100, score), groups, summaries }
+}
+
+export function scoreTestdata(
+  doc: Testdata,
+  passed: boolean[],
+): { score: number; groups: boolean[] } {
+  const { score, groups } = scoreTestdataWithGroups(doc, passed)
+  return { score, groups }
 }

@@ -24,9 +24,6 @@ const loading = ref(false),
   draftId = ref(''),
   appliedId = ref(''),
   ownOnly = ref(false)
-const health = ref<{
-  native?: { online: boolean; queued: number; running: number }
-} | null>(null)
 let request = 0,
   timer = 0
 async function api(path: string) {
@@ -40,16 +37,12 @@ async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    const [result, status] = await Promise.all([
-      api(
-        `/submissions?offset=${offset.value}&limit=50${appliedId.value ? `&id=${encodeURIComponent(appliedId.value)}` : ''}${ownOnly.value && viewer.value ? `&authorId=${encodeURIComponent(viewer.value.userId)}` : ''}`,
-      ),
-      api('/health').catch(() => null),
-    ])
+    const result = await api(
+      `/submissions?offset=${offset.value}&limit=50${appliedId.value ? `&id=${encodeURIComponent(appliedId.value)}` : ''}${ownOnly.value && viewer.value ? `&authorId=${encodeURIComponent(viewer.value.userId)}` : ''}`,
+    )
     if (id !== request) return
     rows.value = result.submissions || []
     nextOffset.value = result.nextOffset ?? null
-    health.value = status
   } catch (e) {
     if (id === request) {
       rows.value = []
@@ -154,18 +147,6 @@ onUnmounted(() => {
         刷新
       </button>
     </header>
-    <div class="card availability">
-      {{
-        health?.native
-          ? health.native.online
-            ? '原生评测机在线'
-            : '评测机暂时离线'
-          : '评测机状态暂不可用'
-      }}<span v-if="health?.native">
-        · {{ health.native.queued }} 项排队 ·
-        {{ health.native.running }} 项评测中</span
-      >
-    </div>
     <form class="card filters" @submit.prevent="filter">
       <label
         >提交 ID<input
@@ -249,7 +230,6 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
 }
-.availability,
 .muted {
   color: var(--muted);
 }

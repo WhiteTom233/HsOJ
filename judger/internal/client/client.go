@@ -35,7 +35,10 @@ type Client struct {
 	token   string
 	nodeID  string
 	http    *http.Client
+	machine protocol.Machine
 }
+
+func (c *Client) SetMachine(m protocol.Machine) { c.machine = m }
 
 func New(baseURL, token string, timeout time.Duration) (*Client, error) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
@@ -173,6 +176,7 @@ func (c *Client) Poll(ctx context.Context) (*protocol.Job, error) {
 	body := protocol.PollRequest{
 		ProtocolVersion: 1,
 		Capabilities:    protocol.PollCapabilities(),
+		Machine:         c.machine,
 	}
 	resp, err := c.request(ctx, http.MethodPost, "poll", body, nil)
 	if err != nil {
@@ -193,7 +197,7 @@ func (c *Client) Poll(ctx context.Context) (*protocol.Job, error) {
 }
 
 func (c *Client) Heartbeat(ctx context.Context, job *protocol.Job) error {
-	body := map[string]string{}
+	body := map[string]any{"machine": c.machine}
 	if job != nil {
 		body["id"] = job.ID
 		body["leaseToken"] = job.LeaseToken
