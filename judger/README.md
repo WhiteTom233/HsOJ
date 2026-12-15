@@ -35,7 +35,9 @@ Optional settings:
 
 - `HSOJ_WORK_DIR`: persistent state and scratch root (default `/var/lib/hsoj-judger`).
 - `HSOJ_CACHE_GIB`: cache quota (default `4`).
-- `HSOJ_WORKERS`: concurrent worker loops (default `2`).
+- `HSOJ_WORKERS`: concurrent worker loops (default max(1, CPU count minus one), capped at 32 and further limited by available memory in native mode).
+- `HSOJ_NODE_ID`: optional stable node identity. When unset, `.node-id` in the private work directory stores it.
+- `HSOJ_IDLE_SECONDS`: idle duration before `--drain` exits (default `30`).
 - `HSOJ_POLL_INTERVAL_MS`: idle poll interval (default `2000`).
 - `HSOJ_BWRAP`: Bubblewrap executable (default `bwrap`).
 - `HSOJ_CGROUP_ROOT`: delegated cgroup v2 root; auto-detected if omitted.
@@ -65,13 +67,13 @@ Review host hardening and compiler package updates regularly. The judge service 
 
 ## 临时按需会话
 
-若当前计算环境提供受信任的站点项目 token 读取工具，可使用 [ondemand/README.md](ondemand/README.md) 在当前计算会话中按需启动 worker。该流程使用 Debian 13 x86_64、GCC 14、QEMU TCG 离线 guest 和 Bubblewrap/cgroup v2 沙箱；它不要求用户准备个人服务器，也不会自动启动或跨会话持久运行。通常用户请求启动评测时使用 `--drain`，队列为空后进程退出，后续任务需要再次启动。计算会话重置会丢弃本地工作目录、最多 4 GiB 缓存和 7 GiB 稀疏工作卷。每个测试点的标准输出和参考答案上限均为 64 MiB。运行时间不可与原生 CPU 评测直接比较。凭据必须仅从固定站点项目安全读取并通过 runner 的隐藏 stdin 输入，绝不写入文件、命令行或日志。
+在当前 Debian x86_64 会话中，原生 launcher 是默认推荐方式。它需要 GCC/G++、util-linux `unshare` 和 `libseccomp.so.2`，并使用 Go 1.22+，或校验 SHA-256 后解包 Go 1.24.6。详见 [ondemand/README.md](ondemand/README.md)。QEMU VM 仍可作为显式可选通道，通过 `prepare.sh` 和 `run.sh` 启动，不会自动回退到 VM。
 
-可选 smoke test 仅在已准备的隔离 Linux guest 中运行，并保持 Bubblewrap 与 cgroup v2 限制有效。在 `judger/` 下先构建二进制，再通过绝对路径设置 `HSOJ_SMOKE_BINARY`。
+原生 smoke test 在已准备的原生隔离 Linux 环境中运行，不要求 Bubblewrap 或 cgroup v2。先运行 `ondemand/run-native.sh` 完成准备，再在 `judger/` 下设置私有绝对路径执行：
 
 ```sh
 go build -o /absolute/private/workdir/hsoj-judger ./cmd/hsoj-judger
-HSOJ_SMOKE_BINARY=/absolute/private/workdir/hsoj-judger go test ./internal/worker -run TestNativeSmoke -count=1
+HSOJ_NATIVE_GUARD=/absolute/private/workdir/native-guard HSOJ_SMOKE_BINARY=/absolute/private/workdir/hsoj-judger TMPDIR=/absolute/private/workdir/tmp go test ./internal/worker -run TestNativeSmoke -count=1
 ```
 
 未设置该环境变量时测试会跳过。

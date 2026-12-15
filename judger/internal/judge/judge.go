@@ -2,11 +2,13 @@ package judge
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -22,10 +24,11 @@ type Config struct {
 }
 
 type Engine struct {
-	Config  Config
-	Cache   *cache.Cache
-	Client  *client.Client
-	Sandbox sandboxRunner
+	Config     Config
+	Cache      *cache.Cache
+	Client     *client.Client
+	Sandbox    sandboxRunner
+	chunkLocks [64]sync.Mutex
 }
 
 type sandboxRunner interface {
@@ -40,6 +43,41 @@ type preparedTest struct {
 }
 
 const maxExpectedBytes = 64 * 1024 * 1024
+
+func (e *Engine) loadChunk(ctx context.Context, job *protocol.Job, id string, size int64) ([]byte, error) {
+	digest := sha256.Sum256([]byte(id))
+	lock := &e.chunkLocks[int(digest[0])%len(e.chunkLocks)]
+	lock.Lock()
+	defer lock.Unlock()
+
+	cached, _, found, err := e.Cache.GetAlias(id)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		if e.Client == nil {
+			return nil, fmt.Errorf("test chunk is missing from cache")
+		}
+		fetched, hash, err := e.Client.FetchChunk(ctx, job, id)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(fetched)) != size {
+			return nil, fmt.Errorf("test chunk length mismatch")
+		}
+		if err := e.Cache.PutWithHash(fetched, hash); err != nil {
+			return nil, err
+		}
+		if err := e.Cache.SetAlias(id, hash); err != nil {
+			return nil, err
+		}
+		cached = fetched
+	}
+	if int64(len(cached)) != size {
+		return nil, fmt.Errorf("cached test chunk length mismatch")
+	}
+	return cached, nil
+}
 
 func New(cfg Config, c *client.Client, runner *sandbox.Runner) (*Engine, error) {
 	if err := os.MkdirAll(cfg.WorkDir, 0700); err != nil {
@@ -125,9 +163,9 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 		}
 		verdict := "AC"
 		switch {
-		case run.TimedOut:
+		case run.TimedOut || run.CPUTime > time.Duration(timeMs)*time.Millisecond:
 			verdict = "TLE"
-		case run.OOMKilled || run.PeakMemoryBytes > int64(memoryMb)*1024*1024:
+		case run.OOMKilled || run.MemoryLimit || run.PeakMemoryBytes > int64(memoryMb)*1024*1024:
 			verdict = "MLE"
 		case run.OutputLimit:
 			verdict = "OLE"
@@ -147,7 +185,7 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 			}
 		}
 		results = append(results, protocol.CaseResult{
-			Verdict: verdict, TimeMs: run.WallTime.Milliseconds(),
+			Verdict: verdict, TimeMs: elapsedMilliseconds(run),
 			MemoryKb: run.PeakMemoryBytes / 1024,
 		})
 		if verdict != "AC" && overall == "AC" {
@@ -219,37 +257,9 @@ func (e *Engine) loadTests(ctx context.Context, job *protocol.Job, root string) 
 					writeErr = fmt.Errorf("invalid test chunk size")
 					break
 				}
-				cached, _, found, err := e.Cache.GetAlias(chunk.ID)
+				cached, err := e.loadChunk(ctx, job, chunk.ID, chunk.Bytes)
 				if err != nil {
 					writeErr = err
-					break
-				}
-				if !found {
-					if e.Client == nil {
-						writeErr = fmt.Errorf("test chunk is missing from cache")
-						break
-					}
-					fetched, hash, err := e.Client.FetchChunk(ctx, job, chunk.ID)
-					if err != nil {
-						writeErr = err
-						break
-					}
-					if int64(len(fetched)) != chunk.Bytes {
-						writeErr = fmt.Errorf("test chunk length mismatch")
-						break
-					}
-					if err := e.Cache.PutWithHash(fetched, hash); err != nil {
-						writeErr = err
-						break
-					}
-					if err := e.Cache.SetAlias(chunk.ID, hash); err != nil {
-						writeErr = err
-						break
-					}
-					cached = fetched
-				}
-				if int64(len(cached)) != chunk.Bytes {
-					writeErr = fmt.Errorf("cached test chunk length mismatch")
 					break
 				}
 				if _, err := output.Write(cached); err != nil {
@@ -352,4 +362,19 @@ func trimMessage(data []byte) string {
 		message = message[:1000]
 	}
 	return message
+}
+
+func elapsedMilliseconds(run sandbox.RunResult) int64 {
+	elapsed := run.CPUTime
+	if elapsed <= 0 {
+		elapsed = run.WallTime
+	}
+	if elapsed <= 0 {
+		return 0
+	}
+	ms := int64((elapsed + time.Millisecond/2) / time.Millisecond)
+	if ms < 1 {
+		return 1
+	}
+	return ms
 }

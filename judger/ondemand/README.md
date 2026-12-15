@@ -1,26 +1,33 @@
 # 按需 C++ 评测（临时会话）
 
-HsOJ 站点仍由 Cloudflare Worker 提供服务；本模式只在当前已授权的计算会话里临时启动原生 C++ 评测器。用户无需准备或维护个人服务器。评测器不会自动启动，也不会在会话结束后持久运行；当前工作目录、缓存和 7 GiB 稀疏工作卷会在计算会话重置时消失。缓存最多使用 4 GiB。
+HsOJ 站点仍由 Cloudflare Worker 提供服务。本机默认使用原生 launcher，在当前已授权会话中按需启动，不要求个人服务器，也不会自动启动或跨会话持久运行。使用 Debian x86_64、GCC/G++、util-linux `unshare` 和 `libseccomp.so.2`。Go 1.22+ 可直接使用，否则 launcher 下载 Go 1.24.6 并在解包前验证 SHA-256。创建私有工作目录时使用绝对路径和 700 权限，例如 `mkdir -m 700 /path/to/private-work`；不需要在 `/tmp` 准备目录。
+
+默认 worker 数为 max(1, CPU 数减一)，最多 32；原生模式还会按可用内存进一步限制。可用 `HSOJ_WORKERS` 覆盖。`HSOJ_NODE_ID` 可指定节点身份；未设置时，私有工作目录中的 `.node-id` 会持久保存稳定身份。`HSOJ_IDLE_SECONDS` 控制 `--drain` 空闲退出时间，默认 30 秒。每个节点的 4 GiB LRU 缓存由该节点的 worker 共享。`X-HsOJ-Node-Id` 是节点身份标识，不是秘密。认证仍使用共享节点认证配置。多个节点必须使用不同工作目录。
+
+原生隔离使用 PID、网络和挂载 user namespaces、seccomp 与资源限制。CPU 时间由 `wait4` 统计，并配有 wall time 安全限制。`RLIMIT_AS` 限制虚拟地址空间，不等同于 cgroup RSS；对异常的 GCC `std::bad_alloc`，MLE 判定属于尽力处理。
 
 ## 准备和运行
 
-在受信任的终端中为当前会话选择一个私有工作目录（路径须为绝对路径、目录归当前用户所有且权限为 700 或更严格）。准备步骤会验证 Debian 签名的包索引及所下载包的校验和，并准备 Go 工具链和隔离用的 QEMU guest：
+在受信任的终端中为当前会话选择一个私有工作目录（绝对路径、目录归当前用户所有且权限为 700）。默认运行原生模式：
+
+```sh
+bash judger/ondemand/run-native.sh /absolute/private/workdir --check
+bash judger/ondemand/run-native.sh /absolute/private/workdir --once
+bash judger/ondemand/run-native.sh /absolute/private/workdir --drain
+```
+
+- `--check` 发送 heartbeat 并检查 worker。
+- `--once` 最多领取并处理一个任务。
+- `--drain` 连续处理，直到队列为空后退出。通常启动评测使用此模式，后续任务到达后需要再次启动。
+
+QEMU VM 通道仍可显式选择，不会自动回退：先运行 `prepare.sh`，再使用 `run.sh`。
 
 ```sh
 bash judger/ondemand/prepare.sh /absolute/private/workdir
-```
-
-然后在该目录上执行一种模式：
-
-```sh
 bash judger/ondemand/run.sh /absolute/private/workdir --check
 bash judger/ondemand/run.sh /absolute/private/workdir --once
 bash judger/ondemand/run.sh /absolute/private/workdir --drain
 ```
-
-- `--check` 检查真实 Bubblewrap/cgroup 沙箱并发送已认证 heartbeat，不领取任务。
-- `--once` 作为单个 worker 最多领取并处理一个任务。
-- `--drain` 使用单个 worker 连续处理，直到第一次发现队列为空。通常用户提出启动评测时应使用此模式。队列为空后进程会退出，之后到达的任务需要再次启动。普通 Go 可执行文件在未指定有限模式时默认持续运行。
 
 各模式互斥。每个测试点的标准输出和参考答案上限均为 64 MiB。评测任务需要通过站点管理配置的原生节点与上传清单才能进入队列；对应的 chunk 清单必须由同一个站点项目配对提供，才能复用数据块。
 
@@ -36,13 +43,13 @@ bash judger/ondemand/run.sh /absolute/private/workdir --drain
 
 ## 隔离与资源
 
-计算会话使用 Debian 13 x86_64 和 GCC 14。每个提交在无网络的 Bubblewrap 沙箱中评测，并受 cgroup v2 限制；guest 通过 QEMU TCG 运行，不接入 guest 网卡。提交代码是不可信输入，必须保持这些隔离和资源限制开启。TCG 仿真的运行时间与原生 CPU 评测不可直接比较。
+原生模式不使用 QEMU、Bubblewrap 或 cgroup。提交代码通过 PID、网络和挂载 user namespaces 及 seccomp 隔离。CPU 时间由 `wait4` 统计并配有 wall time 安全限制。`RLIMIT_AS` 限制虚拟地址空间，不代表 RSS；对异常的 GCC `std::bad_alloc`，MLE 判定是尽力处理。QEMU TCG VM 仍可作为显式可选通道，其运行时间不可与原生评测直接比较。
 
-可选的 smoke test 只应在已准备且启用 Bubblewrap 与 cgroup v2 限制的隔离 Linux guest 中运行。先在 `judger/` 下构建 runner，再将环境变量指向绝对路径：
+原生 smoke test 可在原生隔离环境中运行，不需要 Bubblewrap 或 cgroup v2。先运行 `run-native.sh` 完成准备，然后在 `judger/` 下构建 runner 并设置私有绝对路径：
 
 ```sh
 go build -o /absolute/private/workdir/hsoj-judger ./cmd/hsoj-judger
-HSOJ_SMOKE_BINARY=/absolute/private/workdir/hsoj-judger go test ./internal/worker -run TestNativeSmoke -count=1
+HSOJ_NATIVE_GUARD=/absolute/private/workdir/native-guard HSOJ_SMOKE_BINARY=/absolute/private/workdir/hsoj-judger TMPDIR=/absolute/private/workdir/tmp go test ./internal/worker -run TestNativeSmoke -count=1
 ```
 
 未设置 `HSOJ_SMOKE_BINARY` 时测试会跳过。此测试不是线上任务检查，也不会代替 `--check` 的 heartbeat。

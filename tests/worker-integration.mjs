@@ -655,6 +655,8 @@ test('native asset protocol leases test chunks and recomputes group scores on th
   assert.equal(chunkResponse.status, 200)
   assert.deepEqual(Buffer.from(await chunkResponse.arrayBuffer()), chunkData)
   assert.match(chunkResponse.headers.get('x-hsoj-sha256') || '', /^[a-f0-9]{64}$/)
+  const foreignNode = await worker.fetch(request('/api/native/chunks/' + chunkId, { headers: { ...headers, 'X-HsOJ-Node-Id': 'other-node' } }), env)
+  assert.equal(foreignNode.status, 409)
   const wrongLease = await worker.fetch(request('/api/native/chunks/' + chunkId, {
     headers: { ...headers, 'X-HsOJ-Lease-Token': 'not-the-lease' },
   }), env)
@@ -724,4 +726,65 @@ test('native claim expands large chunk-backed cases into plain JSON tests', asyn
   assert.equal(test.expected, 'answer\n')
   assert.equal(JSON.stringify(claimed.data.job).includes(id), false)
   assert.equal(JSON.stringify(claimed.data.job).includes('chunks'), false)
+})
+
+test('native nodes heartbeat independently and health aggregates online nodes', async () => {
+  const nodeTokenFor = async (nodeId) => {
+    const response = await worker.fetch(request('/api/native/heartbeat', {
+      method: 'POST', body: {},
+      headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': nodeId },
+    }), env)
+    return response
+  }
+  const [one, two] = await Promise.all([nodeTokenFor('node-one'), nodeTokenFor('node-two')])
+  assert.equal(one.status, 200)
+  const malformed = await worker.fetch(request('/api/native/heartbeat', { method: 'POST', body: {}, headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': '../bad' } }), env)
+  assert.equal(malformed.status, 400)
+  assert.equal(two.status, 200)
+  const health = await call('/api/health')
+  assert.equal(health.response.status, 200)
+  assert.ok(health.data.native.onlineNodes >= 2, JSON.stringify(health.data.native))
+  db.prepare('UPDATE nodes SET revoked_at=? WHERE id=?').run(Date.now(), 'native-id-node-one')
+  assert.equal((await nodeTokenFor('node-one')).status, 403)
+  assert.equal((await nodeTokenFor('node-two')).status, 200)
+})
+
+test('parallel native nodes receive distinct jobs and leases stay node-bound', async () => {
+  const create = async (user) => {
+    const created = await call('/api/submissions', { method: 'POST', user, body: { problem: 'node-lease-fixture', language: 'cpp-native', source: '#include <iostream>\nint main(){int a,b;std::cin>>a>>b;std::cout<<a+b;}' } })
+    assert.equal(created.response.status, 201, JSON.stringify(created.data))
+    return created.data.submission.id
+  }
+  const fixture = await call('/api/problems', { method: 'POST', user: 'multi-creator', body: problemBody('node-lease-fixture') })
+  assert.equal(fixture.response.status, 201, JSON.stringify(fixture.data))
+  const [id1, id2] = await Promise.all([create('multi-node-user-1'), create('multi-node-user-2')])
+  for (const id of [id1, id2]) db.prepare('UPDATE submissions SET created_at=? WHERE id=?').run('1999-01-01T00:00:00.000Z', id)
+  const poll = (nodeId) => call('/api/native/poll', { method: 'POST', body: pollBody, headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': nodeId } })
+  const [p1, p2] = await Promise.all([poll('claim-one'), poll('claim-two')])
+  assert.equal(p1.response.status, 200)
+  assert.equal(p2.response.status, 200)
+  const [j1, j2] = [p1.data.job, p2.data.job]
+  assert.ok(j1 && j2)
+  assert.notEqual(j1.id, j2.id)
+  assert.deepEqual(new Set([j1.id, j2.id]), new Set([id1, id2]))
+  assert.equal(j1.attempt, 1)
+  assert.equal(j2.attempt, 1)
+  const callNode = (nodeId, route, body) => call(`/api/native/${route}`, { method: 'POST', body, headers: { 'X-HsOJ-Node': nodeToken, 'X-HsOJ-Node-Id': nodeId } })
+  assert.equal((await callNode('claim-one', 'heartbeat', { id: j2.id, leaseToken: j2.leaseToken })).response.status, 409)
+  const result = { verdict: 'AC', score: 100, cases: j1.tests.map(() => ({ verdict: 'AC', timeMs: 1 })) }
+  assert.equal((await callNode('claim-one', 'finish', { id: j2.id, leaseToken: j2.leaseToken, result })).response.status, 409)
+  const finish = { id: j1.id, leaseToken: j1.leaseToken, result }
+  assert.equal((await callNode('claim-one', 'finish', finish)).response.status, 200)
+  assert.equal((await callNode('claim-two', 'finish', finish)).response.status, 409)
+  assert.equal((await callNode('claim-one', 'finish', finish)).response.status, 200)
+  db.prepare('UPDATE submissions SET lease_until=1 WHERE id=?').run(j2.id)
+  const recovered = await poll('claim-one')
+  assert.equal(recovered.response.status, 200)
+  assert.equal(recovered.data.job.id, j2.id)
+  assert.equal(recovered.data.job.attempt, 2)
+  assert.notEqual(recovered.data.job.leaseToken, j2.leaseToken)
+  const oldFinish = { id: j2.id, leaseToken: j2.leaseToken, result: { verdict: 'AC', score: 100, cases: j2.tests.map(() => ({ verdict: 'AC', timeMs: 1 })) } }
+  assert.equal((await callNode('claim-one', 'finish', oldFinish)).response.status, 409)
+  const newFinish = { ...oldFinish, leaseToken: recovered.data.job.leaseToken }
+  assert.equal((await callNode('claim-one', 'finish', newFinish)).response.status, 200)
 })

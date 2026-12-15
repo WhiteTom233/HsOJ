@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,8 @@ func main() {
 
 	checkMode := flag.Bool("check", false, "check local runner and API heartbeat without claiming jobs")
 	onceMode := flag.Bool("once", false, "poll at most one job")
-	drainMode := flag.Bool("drain", false, "process serially until the first empty poll")
+	drainMode := flag.Bool("drain", false, "process jobs until the queue stays empty")
+	stdioMode := flag.Bool("stdio-channel", false, "use stdin/stdout as native channel")
 	channelMode := flag.Bool("channel", false, "use offline VM virtio channel")
 	flag.Parse()
 	selected := 0
@@ -44,8 +46,11 @@ func main() {
 	if selected > 1 {
 		log.Fatal("--check, --once, and --drain are mutually exclusive")
 	}
-	if *channelMode && selected != 1 {
-		log.Fatal("--channel requires exactly one of --check, --once, or --drain")
+	if (*channelMode || *stdioMode) && selected != 1 {
+		log.Fatal("channel mode requires exactly one of --check, --once, or --drain")
+	}
+	if *channelMode && *stdioMode {
+		log.Fatal("--channel and --stdio-channel are mutually exclusive")
 	}
 	if flag.NArg() != 0 {
 		log.Fatal("unexpected positional arguments")
@@ -54,12 +59,18 @@ func main() {
 	token := env("HSOJ_NODE_TOKEN", "")
 	workDir := env("HSOJ_WORK_DIR", "/var/lib/hsoj-judger")
 	cacheGiB := envInt("HSOJ_CACHE_GIB", 4)
-	workers := envInt("HSOJ_WORKERS", 2)
+	workers := envInt("HSOJ_WORKERS", min(32, max(1, runtime.NumCPU()-1)))
+	if os.Getenv("HSOJ_NATIVE_GUARD") != "" {
+		if available, ok := memAvailableMiB(); ok {
+			workers = min(workers, max(1, (available-512)/1024))
+		}
+	}
+	idleSeconds := envInt("HSOJ_IDLE_SECONDS", 30)
 	pollInterval := time.Duration(envInt("HSOJ_POLL_INTERVAL_MS", 2000)) * time.Millisecond
 	bwrap := env("HSOJ_BWRAP", "bwrap")
 	cgroupRoot := env("HSOJ_CGROUP_ROOT", "")
 
-	if !*channelMode && (baseURL == "" || token == "") {
+	if !*channelMode && !*stdioMode && (baseURL == "" || token == "") {
 		log.Fatal("HSOJ_BASE_URL and HSOJ_NODE_TOKEN are required")
 	}
 	if cacheGiB < 1 || cacheGiB > 64 {
@@ -73,7 +84,9 @@ func main() {
 	}
 	var api *client.Client
 	var err error
-	if *channelMode {
+	if *stdioMode {
+		api = client.NewChannel(stdioChannel{})
+	} else if *channelMode {
 		device, openErr := os.OpenFile("/dev/vport0p1", os.O_RDWR, 0)
 		if openErr != nil {
 			log.Fatal("offline channel unavailable")
@@ -81,12 +94,12 @@ func main() {
 		defer device.Close()
 		api = client.NewChannel(device)
 	} else {
-		api, err = client.New(baseURL, token, 30*time.Second)
+		api, err = client.NewForWorkDir(baseURL, token, 30*time.Second, workDir)
 	}
 	if err != nil {
 		log.Fatal("client initialization failed")
 	}
-	runner, err := sandbox.New(sandbox.Config{Bwrap: bwrap, CgroupRoot: cgroupRoot})
+	runner, err := sandbox.New(sandbox.Config{Bwrap: bwrap, CgroupRoot: cgroupRoot, NativeGuard: os.Getenv("HSOJ_NATIVE_GUARD")})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -115,24 +128,41 @@ func main() {
 	if *onceMode || *drainMode {
 		boundedCtx, stopBounded := context.WithCancel(context.Background())
 		defer stopBounded()
-		w := &worker.Worker{ID: 1, Client: api, Engine: engine, PollInterval: pollInterval}
 		count := 0
-		for {
+		if *onceMode {
+			w := &worker.Worker{ID: 1, Client: api, Engine: engine, PollInterval: pollInterval}
 			processed, processErr := w.ProcessOne(boundedCtx)
 			if processErr != nil {
 				log.Fatal("bounded worker failed")
 			}
-			if !processed {
-				log.Printf("queue empty; completed %d jobs", count)
-				return
+			if processed {
+				count = 1
 			}
-			count++
-			log.Printf("completed %d jobs", count)
-			if *onceMode {
-				return
+		} else {
+			drainWorkers := workers
+			if *channelMode {
+				drainWorkers = 1
+			}
+			log.Printf("workers=%d", drainWorkers)
+			drainIdle := time.Duration(idleSeconds) * time.Second
+			if *channelMode {
+				drainIdle = 0
+			}
+			count, err = worker.Drain(boundedCtx, drainWorkers, drainIdle, pollInterval, func(ctx context.Context, id int) (bool, error) {
+				return (&worker.Worker{ID: id, Client: api, Engine: engine, PollInterval: pollInterval}).ProcessOne(ctx)
+			})
+			if err != nil {
+				log.Fatal("bounded worker failed")
 			}
 		}
+		if *onceMode {
+			log.Printf("completed %d jobs", count)
+		} else {
+			log.Printf("queue empty; completed %d jobs", count)
+		}
+		return
 	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var wait sync.WaitGroup
@@ -166,4 +196,28 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+type stdioChannel struct{}
+
+func (stdioChannel) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
+func (stdioChannel) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
+func (stdioChannel) Close() error                { return nil }
+
+func memAvailableMiB() (int, bool) {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] == "MemAvailable:" {
+			kib, err := strconv.Atoi(fields[1])
+			if err != nil {
+				return 0, false
+			}
+			return kib / 1024, true
+		}
+	}
+	return 0, false
 }

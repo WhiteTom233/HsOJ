@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +24,8 @@ import (
 
 const maxChunkBytes = 4 * 1024 * 1024
 
+var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
 type StatusError struct{ Code int }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("HsOJ API request failed: HTTP %d", e.Code) }
@@ -27,6 +33,7 @@ func (e *StatusError) Error() string { return fmt.Sprintf("HsOJ API request fail
 type Client struct {
 	baseURL string
 	token   string
+	nodeID  string
 	http    *http.Client
 }
 
@@ -53,11 +60,78 @@ func New(baseURL, token string, timeout time.Duration) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	nodeID := os.Getenv("HSOJ_NODE_ID")
+	if nodeID != "" {
+		if !nodeIDPattern.MatchString(nodeID) {
+			return nil, fmt.Errorf("HSOJ_NODE_ID must match [A-Za-z0-9_-]{1,64}")
+		}
+	} else {
+		var randomID [16]byte
+		if _, err := rand.Read(randomID[:]); err != nil {
+			return nil, fmt.Errorf("generate node ID: %w", err)
+		}
+		nodeID = hex.EncodeToString(randomID[:])
+	}
 	return &Client{
 		baseURL: strings.TrimRight(u.String(), "/"),
 		token:   token,
+		nodeID:  nodeID,
 		http:    &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
+}
+
+// NewForWorkDir loads or creates a stable node ID in workDir when no
+// HSOJ_NODE_ID override is configured.
+func NewForWorkDir(baseURL, token string, timeout time.Duration, workDir string) (*Client, error) {
+	c, err := New(baseURL, token, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if os.Getenv("HSOJ_NODE_ID") != "" {
+		return c, nil
+	}
+	if err := os.MkdirAll(workDir, 0700); err != nil {
+		return nil, fmt.Errorf("create work directory: %w", err)
+	}
+	path := filepath.Join(workDir, ".node-id")
+	info, err := os.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Size() > 65 {
+			return nil, fmt.Errorf("invalid persisted node ID")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read persisted node ID: %w", err)
+		}
+		if len(data) > 65 {
+			return nil, fmt.Errorf("invalid persisted node ID")
+		}
+		id := strings.TrimSpace(string(data))
+		if !nodeIDPattern.MatchString(id) {
+			return nil, fmt.Errorf("invalid persisted node ID")
+		}
+		c.nodeID = id
+		return c, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("inspect persisted node ID: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		if os.IsExist(err) {
+			return nil, fmt.Errorf("persisted node ID appeared during creation; retry initialization")
+		}
+		return nil, fmt.Errorf("create persisted node ID: %w", err)
+	}
+	_, writeErr := f.WriteString(c.nodeID + "\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		return nil, fmt.Errorf("write persisted node ID: %w", writeErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close persisted node ID: %w", closeErr)
+	}
+	return c, nil
 }
 
 func (c *Client) endpoint(path string) string {
@@ -78,6 +152,7 @@ func (c *Client) request(ctx context.Context, method, path string, body any, hea
 		return nil, err
 	}
 	req.Header.Set("X-HsOJ-Node", c.token)
+	req.Header.Set("X-HsOJ-Node-Id", c.nodeID)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

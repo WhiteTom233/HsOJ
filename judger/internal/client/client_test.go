@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 	"time"
 
@@ -84,5 +85,62 @@ func TestNewRequiresSecureOrigin(t *testing.T) {
 		if _, err := New(base, "token", time.Second); err != nil {
 			t.Errorf("rejected %q: %v", base, err)
 		}
+	}
+}
+
+func TestNodeIDHeaderAndOverride(t *testing.T) {
+	t.Setenv("HSOJ_NODE_ID", "worker_node-7")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-HsOJ-Node-Id"); got != "worker_node-7" {
+			t.Errorf("node ID header = %q", got)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	c, err := New(server.URL, "secret", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Heartbeat(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HSOJ_NODE_ID", "invalid id")
+	if _, err := New(server.URL, "secret", time.Second); err == nil {
+		t.Fatal("accepted invalid node ID")
+	}
+
+	t.Setenv("HSOJ_NODE_ID", "")
+	c, err = New(server.URL, "secret", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(c.nodeID) {
+		t.Fatalf("generated node ID is not 128-bit hex: %q", c.nodeID)
+	}
+}
+
+func TestNewForWorkDirPersistsNodeIDPerDirectory(t *testing.T) {
+	t.Setenv("HSOJ_NODE_ID", "")
+	base := "http://localhost:8080"
+	firstDir := t.TempDir()
+	secondDir := t.TempDir()
+	first, err := NewForWorkDir(base, "secret", time.Second, firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewForWorkDir(base, "secret", time.Second, firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.nodeID != first.nodeID {
+		t.Fatalf("reloaded ID %q, want %q", restarted.nodeID, first.nodeID)
+	}
+	other, err := NewForWorkDir(base, "secret", time.Second, secondDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.nodeID == first.nodeID {
+		t.Fatal("separate work directories shared node ID")
 	}
 }

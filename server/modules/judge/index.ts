@@ -5,7 +5,13 @@ import { streamJobJson, streamJobManifest } from '../problems/read-data'
 
 const LEASE_MS = 10 * 60_000
 const MAX_ATTEMPTS = 3
-const NODE_ID = 'native-worker'
+const LEGACY_NODE_ID = 'native-worker'
+const NODE_HEADER = 'X-HsOJ-Node-Id'
+function nodeId(req: Request): string | null {
+  const id = req.headers.get(NODE_HEADER)
+  if (id === null) return LEGACY_NODE_ID
+  return /^[A-Za-z0-9_-]{1,64}$/.test(id) ? `native-id-${id}` : null
+}
 type CompilerProfile = {
   compiler: 'g++'
   standard: string
@@ -53,13 +59,13 @@ async function authorized(req: Request, env: Env): Promise<boolean> {
   return (await digest(token)) === expected
 }
 
-async function touchNode(db: Env['DB'], tokenHash: string): Promise<number> {
+async function touchNode(db: Env['DB'], id: string, tokenHash: string): Promise<number> {
   const stamp = Date.now()
   await db
     .prepare(
       "INSERT INTO nodes(id,name,token_hash,languages_json,created_by,created_at,last_seen_at,revoked_at) VALUES(?,'HsOJ native worker',?,'[\"cpp-native\"]','system',?,?,NULL) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,last_seen_at=excluded.last_seen_at",
     )
-    .bind(NODE_ID, tokenHash, stampIso(), stamp)
+    .bind(id, tokenHash, stampIso(), stamp)
     .run()
   return stamp
 }
@@ -85,6 +91,7 @@ async function expireLeases(db: Env['DB'], stamp = Date.now()): Promise<void> {
 export async function nativeHealth(db: Env['DB']): Promise<{
   online: boolean
   lastSeenAt: number | null
+  onlineNodes: number
   queued: number
   running: number
 }> {
@@ -92,9 +99,9 @@ export async function nativeHealth(db: Env['DB']): Promise<{
   const [node, queued, running] = await Promise.all([
     db
       .prepare(
-        'SELECT last_seen_at FROM nodes WHERE id=? AND revoked_at IS NULL',
+        'SELECT MAX(last_seen_at) AS last_seen_at, SUM(CASE WHEN last_seen_at>? THEN 1 ELSE 0 END) AS online_nodes FROM nodes WHERE (id=? OR id LIKE ?) AND revoked_at IS NULL',
       )
-      .bind(NODE_ID)
+      .bind(Date.now() - 90_000, LEGACY_NODE_ID, 'native-id-%')
       .first<{ last_seen_at?: unknown }>(),
     db
       .prepare(
@@ -121,8 +128,10 @@ export async function nativeHealth(db: Env['DB']): Promise<{
   ])
   const seen = Number(node?.last_seen_at)
   const lastSeenAt = Number.isFinite(seen) && seen > 0 ? seen : null
+  const onlineNodes = Number((node as { online_nodes?: unknown } | null)?.online_nodes) || 0
   return {
-    online: lastSeenAt !== null && Date.now() - lastSeenAt < 90_000,
+    online: onlineNodes > 0,
+    onlineNodes,
     lastSeenAt,
     queued: count(queued),
     running: count(running),
@@ -145,6 +154,7 @@ async function claim(
   bucket: Env['BUCKET'],
   profiles: CompilerProfile[],
   assetMode = false,
+  node: string,
 ): Promise<Job | null> {
   const stamp = Date.now()
   await expireLeases(db, stamp)
@@ -156,18 +166,20 @@ async function claim(
     profile.standard,
     profile.optimization,
   ])
+  const leaseToken = crypto.randomUUID()
+  const leaseUntil = stamp + LEASE_MS
   const row = await db
     .prepare(
-      `SELECT s.id,s.user_id,s.source_key,s.cases_key,s.limits_json,s.standard,s.optimization,s.attempts
+      `UPDATE submissions SET status='running',attempts=attempts+1,lease_token=?,lease_until=?,node_id=?,updated_at=? WHERE id=(SELECT s.id
        FROM submissions s JOIN problems p ON p.id=s.problem_id
        WHERE s.language='cpp-native' AND s.status='queued' AND s.attempts<s.max_attempts AND s.cases_key IS NOT NULL
          AND s.user_id!='__native_verify__'
          AND (s.scope='practice' AND s.batch_id IS NULL OR
            s.scope='batch' AND s.batch_id IS NOT NULL AND EXISTS (
              SELECT 1 FROM batches b WHERE b.id=s.batch_id AND b.status IN ('queued','running') AND b.uploading=0))
-         AND (${profileClause}) ORDER BY s.created_at,s.id LIMIT 1`,
+         AND (${profileClause}) ORDER BY s.created_at,s.id LIMIT 1) RETURNING id,user_id,source_key,cases_key,limits_json,standard,optimization,attempts`
     )
-    .bind(...binds)
+    .bind(leaseToken, leaseUntil, node, stampIso(), ...binds)
     .first<{
       id: string
       user_id: string
@@ -184,15 +196,6 @@ async function claim(
       candidate.standard === row.standard &&
       candidate.optimization === row.optimization,
   )!
-  const leaseToken = crypto.randomUUID()
-  const leaseUntil = stamp + LEASE_MS
-  const update = await db
-    .prepare(
-      `UPDATE submissions SET status='running',attempts=attempts+1,lease_token=?,lease_until=?,node_id=?,updated_at=? WHERE id=? AND language='cpp-native' AND status='queued' AND attempts<max_attempts AND ((scope='practice' AND batch_id IS NULL) OR (scope='batch' AND batch_id IS NOT NULL AND EXISTS (SELECT 1 FROM batches b WHERE b.id=submissions.batch_id AND b.status IN ('queued','running') AND b.uploading=0)))`,
-    )
-    .bind(leaseToken, leaseUntil, NODE_ID, stampIso(), row.id)
-    .run()
-  if (!update.meta?.changes) return null
   const [sourceObj, casesObj] = await Promise.all([
     bucket.get(row.source_key),
     row.cases_key ? bucket.get(row.cases_key) : Promise.resolve(null),
@@ -289,7 +292,7 @@ async function claim(
     protocolVersion: 1,
     id: row.id,
     leaseToken,
-    attempt: Number(row.attempts) + 1,
+    attempt: Number(row.attempts),
     leaseUntil,
     profile,
     source: await sourceObj.text(),
@@ -346,6 +349,7 @@ async function finish(
   id: string,
   leaseToken: string,
   clean: JudgeResult,
+  node: string,
 ): Promise<'ok' | 'lost' | 'invalid'> {
   const row = await env.DB.prepare(
     "SELECT cases_key FROM submissions WHERE id=? AND language='cpp-native'",
@@ -376,7 +380,7 @@ async function finish(
     }
   }
   const stamp = Date.now()
-  const finishMarker = 'finish:' + await digest(leaseToken)
+  const finishMarker = 'finish:' + await digest(JSON.stringify([node, leaseToken]))
   const updated = await env.DB
     .prepare(
       "UPDATE submissions SET status='finished',verdict=?,score=?,result_json=?,updated_at=?,lease_token=NULL,lease_until=NULL,node_id=NULL,last_error=? WHERE id=? AND language='cpp-native' AND status='running' AND node_id=? AND lease_token=? AND lease_until>=?",
@@ -388,7 +392,7 @@ async function finish(
       stampIso(),
       finishMarker,
       id,
-      NODE_ID,
+      node,
       leaseToken,
       stamp,
     )
@@ -417,20 +421,21 @@ async function nativeChunk(
   req: Request,
   env: Env,
   chunkId: string,
+  nodeIdValue: string,
 ): Promise<Response> {
   const jobId = req.headers.get('X-HsOJ-Job') || ''
   const leaseToken = req.headers.get('X-HsOJ-Lease-Token') || ''
   if (!jobId || !leaseToken)
     return fail(400, 'invalid_lease', 'Job id and lease token are required')
   const node = await env.DB.prepare('SELECT revoked_at FROM nodes WHERE id=?')
-    .bind(NODE_ID)
+    .bind(nodeIdValue)
     .first<{ revoked_at?: unknown }>()
   if (node?.revoked_at)
     return fail(403, 'node_revoked', 'Native worker node has been revoked')
   const row = await env.DB.prepare(
     "SELECT cases_key FROM submissions WHERE id=? AND language='cpp-native' AND status='running' AND node_id=? AND lease_token=? AND lease_until>=?",
   )
-    .bind(jobId, NODE_ID, leaseToken, Date.now())
+    .bind(jobId, nodeIdValue, leaseToken, Date.now())
     .first<{ cases_key?: string | null }>()
   if (!row?.cases_key)
     return fail(409, 'lease_lost', 'Lease expired or was replaced')
@@ -475,6 +480,8 @@ export async function handleJudge(
   env: Env,
   path: string,
 ): Promise<Response> {
+  const id = nodeId(req)
+  if (!id) return fail(400, 'invalid_node_id', 'Node id is invalid')
   const chunkRoute = path.match(/^\/api\/native\/chunks\/([0-9a-f-]{36})$/i)
   const route = path.match(/^\/api\/native\/(heartbeat|poll|finish)$/)
   if (!route && !chunkRoute) return fail(404, 'not_found', 'Not found')
@@ -483,7 +490,7 @@ export async function handleJudge(
     if (!(await authorized(req, env)))
       return fail(401, 'native_auth_required', 'Valid native worker token required')
     try {
-      return await nativeChunk(req, env, chunkRoute[1])
+      return await nativeChunk(req, env, chunkRoute[1], id)
     } catch {
       return fail(503, 'judge_unavailable', 'Test-data chunk is temporarily unavailable')
     }
@@ -507,11 +514,11 @@ export async function handleJudge(
     const existingNode = await env.DB.prepare(
       'SELECT revoked_at FROM nodes WHERE id=?',
     )
-      .bind(NODE_ID)
+      .bind(id)
       .first<{ revoked_at?: unknown }>()
     if (existingNode?.revoked_at)
       return fail(403, 'node_revoked', 'Native worker node has been revoked')
-    const tokenHash = await digest(req.headers.get('X-HsOJ-Node') || '')
+    const tokenHash = await digest(JSON.stringify([id, req.headers.get('X-HsOJ-Node') || '']))
     if (route[1] === 'poll') {
       const caps = input.capabilities
       const profiles =
@@ -543,8 +550,8 @@ export async function handleJudge(
               supported.optimization,
         ),
       )
-      await touchNode(env.DB, tokenHash)
-      const job = await claim(env.DB, env.BUCKET, acceptedProfiles, assetMode)
+      await touchNode(env.DB, id, tokenHash)
+      const job = await claim(env.DB, env.BUCKET, acceptedProfiles, assetMode, id)
       if (job?.testdata) {
         const iterator = assetMode
           ? streamJobManifest(job as unknown as Record<string, unknown>, job.testdata)
@@ -581,7 +588,7 @@ export async function handleJudge(
           'invalid_lease',
           'Submission id and lease token are required together',
         )
-      await touchNode(env.DB, tokenHash)
+      await touchNode(env.DB, id, tokenHash)
       if (!hasLease) return json({ ok: true })
       const until = Date.now() + LEASE_MS
       const result = await env.DB.prepare(
@@ -591,7 +598,7 @@ export async function handleJudge(
           until,
           stampIso(),
           input.id,
-          NODE_ID,
+          id,
           input.leaseToken,
           Date.now(),
         )
@@ -608,8 +615,8 @@ export async function handleJudge(
       )
     const result = cleanResult(input.result)
     if (!result) return fail(400, 'invalid_result', 'Result is invalid')
-    await touchNode(env.DB, tokenHash)
-    const finished = await finish(env, input.id, input.leaseToken, result)
+    await touchNode(env.DB, id, tokenHash)
+    const finished = await finish(env, input.id, input.leaseToken, result, id)
     if (finished === 'invalid')
       return fail(400, 'invalid_result', 'Case results do not match the current test data')
     return finished === 'ok'

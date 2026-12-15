@@ -40,11 +40,9 @@ npm run test:frontend
 
 ## Native C++ Judger
 
-A standalone Bubblewrap + cgroup v2 Go worker lives in `judger/`. It supports the site's C++11/14/17/20/23 profiles with `-O0` and `-O2`, per-case and group limits, grouped/subtask scoring (recomputed by the server), chunk-backed test data, and a persistent 4 GiB SHA-256/LRU cache.
+The native Go worker in `judger/` handles C++11/14/17/20/23 profiles, grouped scoring, leased chunk downloads, and a per-node 4 GiB LRU cache. Output-only problems remain server-judged. On the current Debian x86_64 machine, use the native on-demand launcher by default. It needs GCC/G++, util-linux `unshare`, and `libseccomp.so.2`; it uses Go 1.22+ when available or bootstraps a checksum-verified Go 1.24.6 archive.
 
-The worker has no PostgreSQL, MinIO, or Redis dependency. It communicates with the existing Cloudflare Worker API and downloads chunk data only while holding an active submission lease. Output-only problems remain server-judged.
-
-See [judger/README.md](judger/README.md) for Linux requirements, Bubblewrap/cgroup v2 setup, the systemd service, and configuration. Go unit tests can be run with:
+See [judger/README.md](judger/README.md) for production service deployment and [judger/ondemand/README.md](judger/ondemand/README.md) for temporary native operation. Worker count defaults to max(1, CPU count minus one), capped at 32 and further limited by available memory in native mode. `HSOJ_NODE_ID` sets the node identity; otherwise a stable identity is stored in `.node-id` under the private work directory. `HSOJ_IDLE_SECONDS` defaults to 30 seconds for `--drain`. Go unit tests can be run with:
 
 ```sh
 cd judger
@@ -52,4 +50,4 @@ go test ./...
 go vet ./...
 ```
 
-生产 Worker 可部署在专用 Linux 主机。当前计算会话也可通过 [judger/ondemand/README.md](judger/ondemand/README.md) 按需临时启动隔离评测器，无需个人服务器；它不会自动启动或跨会话持久运行。通常用户请求启动评测时使用 `--drain`，它会在队列为空时退出，后续任务需要再次启动。会话重置会清除工作卷与缓存。每个测试点的标准输出和参考答案上限均为 64 MiB。QEMU TCG 的运行时间不可与原生 CPU 比较。必须保持无网络 guest、Bubblewrap 和 cgroup v2 限制。会话凭据仅能从固定站点项目安全取得并经隐藏 stdin 输入。Cloudflare Workers/Sites 本身不能执行不可信原生程序。
+生产 Worker 可部署在专用 Linux 主机。当前计算会话默认使用原生 launcher，按需启动且不跨会话持久运行。凭据仅能从固定站点项目安全取得并经隐藏 stdin 输入。Cloudflare Workers/Sites 本身不能执行不可信原生程序。

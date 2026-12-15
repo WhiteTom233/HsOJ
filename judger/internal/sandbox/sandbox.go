@@ -18,8 +18,9 @@ import (
 )
 
 type Config struct {
-	Bwrap      string
-	CgroupRoot string
+	Bwrap       string
+	CgroupRoot  string
+	NativeGuard string
 }
 
 type Runner struct {
@@ -43,6 +44,7 @@ type RunResult struct {
 	CPUTime             time.Duration
 	PeakMemoryBytes     int64
 	OOMKilled           bool
+	MemoryLimit         bool
 	InfrastructureError bool
 	Stdout              []byte
 	Stderr              []byte
@@ -87,6 +89,19 @@ func (b *limitedBuffer) Bytes() []byte {
 }
 
 func New(cfg Config) (*Runner, error) {
+	if cfg.NativeGuard != "" {
+		if !filepath.IsAbs(cfg.NativeGuard) {
+			return nil, fmt.Errorf("native guard path must be absolute")
+		}
+		st, err := os.Stat(cfg.NativeGuard)
+		if err != nil {
+			return nil, err
+		}
+		if st.IsDir() || st.Mode()&0111 == 0 {
+			return nil, fmt.Errorf("native guard is not executable")
+		}
+		return &Runner{config: cfg}, nil
+	}
 	if cfg.Bwrap == "" {
 		cfg.Bwrap = "bwrap"
 	}
@@ -105,6 +120,9 @@ func New(cfg Config) (*Runner, error) {
 }
 
 func (r *Runner) Check() error {
+	if r.config.NativeGuard != "" {
+		return r.nativeCheck()
+	}
 	workspace, err := os.MkdirTemp("", "hsoj-sandbox-check-")
 	if err != nil {
 		return fmt.Errorf("create sandbox self-test workspace: %w", err)
@@ -124,6 +142,9 @@ func (r *Runner) Check() error {
 }
 
 func (r *Runner) Run(ctx context.Context, workspace string, args []string, limits RunLimits) RunResult {
+	if r.config.NativeGuard != "" {
+		return r.runNative(ctx, workspace, args, limits)
+	}
 	started := time.Now()
 	if limits.MemoryMB < 32 {
 		limits.MemoryMB = 32
