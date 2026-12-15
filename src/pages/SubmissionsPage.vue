@@ -117,11 +117,25 @@ function verdict(s: Submission) {
     '等待中'
   )
 }
+function verdictClass(s: Submission) {
+  const v = (s.verdict || s.status).toLowerCase()
+  if (['ac', 'accepted', '通过'].includes(v)) return 'accepted'
+  if (
+    ['queued', 'running', 'pending', '等待评测', '评测中', '排队中'].includes(v)
+  )
+    return 'pending'
+  return 'failed'
+}
+function scoreLabel(s: Submission) {
+  if (['queued', 'running', 'pending'].includes(s.status.toLowerCase()))
+    return '—'
+  return typeof s.score === 'number' ? `${s.score} 分` : '—'
+}
 function profile(s: Submission) {
   return s.language === 'output-only'
     ? '仅输出'
     : s.language === 'cpp-native'
-      ? `C++ 原生 · ${s.standard || 'c++17'} ${s.optimization || '-O2'}`
+      ? `${(s.standard || 'c++17').replace('c++', 'C++')} ${s.optimization || '-O2'}`
       : s.language
 }
 onMounted(async () => {
@@ -138,114 +152,324 @@ onUnmounted(() => {
 </script>
 <template>
   <section class="submissions-page">
-    <header class="page-heading">
-      <div>
-        <h1>提交记录</h1>
-        <p class="muted">查看练习提交的代码与评测结果。</p>
-      </div>
-      <button class="secondary" :disabled="loading" @click="refresh">
-        刷新
-      </button>
-    </header>
-    <form class="card filters" @submit.prevent="filter">
-      <label
-        >提交 ID<input
-          v-model="draftId"
-          type="search"
-          placeholder="精确匹配提交 ID" /></label
-      ><label class="own-filter"
-        ><input v-model="ownOnly" type="checkbox" />只看我的提交</label
-      ><button class="secondary">筛选</button
-      ><button class="secondary" type="button" @click="clear">清除</button>
-    </form>
-    <p v-if="error" class="card status-card" role="alert">
-      {{ error }} <button class="secondary" @click="refresh">重试</button>
-    </p>
-    <div v-else-if="loading && !rows.length">正在载入…</div>
-    <div v-else-if="!rows.length" class="card empty">暂无提交记录</div>
-    <div v-else class="submission-list">
-      <article v-for="s in rows" :key="s.id" class="card submission-row">
-        <small
-          >提交 ID：<code>{{ s.id }}</code></small
-        ><RouterLink :to="`/submissions/${encodeURIComponent(s.id)}`"
-          ><strong>{{ s.problemTitle || s.problem }}</strong> · {{ verdict(s)
-          }}<small class="muted"
-            >{{ profile(s) }} ·
-            {{
-              s.createdAt ? new Date(s.createdAt).toLocaleString('zh-CN') : ''
-            }}</small
-          ></RouterLink
+    <h1 class="sr-only">提交记录</h1>
+    <div class="card submission-card">
+      <form class="toolbar" @submit.prevent="filter">
+        <label class="id-filter"
+          ><span class="sr-only">提交 ID</span
+          ><input
+            v-model="draftId"
+            type="search"
+            aria-label="按提交 ID 筛选"
+            placeholder="输入提交 ID"
+        /></label>
+        <label class="own-filter"
+          ><input v-model="ownOnly" type="checkbox" />只看我的提交</label
         >
-      </article>
+        <button class="secondary">筛选</button
+        ><button class="secondary" type="button" @click="clear">清除</button
+        ><button
+          class="secondary refresh"
+          type="button"
+          :disabled="loading"
+          @click="refresh"
+        >
+          刷新
+        </button>
+      </form>
+      <p v-if="error" class="state error-message" role="alert">
+        {{ error }} <button class="secondary" @click="refresh">重试</button>
+      </p>
+      <p v-else-if="loading && !rows.length" class="state" role="status">
+        正在载入…
+      </p>
+      <p v-else-if="!rows.length" class="state" role="status">暂无提交记录</p>
+      <div v-else class="table-scroll">
+        <table>
+          <tbody>
+            <tr v-for="s in rows" :key="s.id">
+              <td class="id-cell">
+                <span class="sr-only">提交 ID</span
+                ><code :title="s.id">{{ s.id }}</code>
+              </td>
+              <td class="title-cell">
+                <span class="sr-only">题目</span
+                ><RouterLink
+                  :title="s.problemTitle || s.problem"
+                  :to="`/submissions/${encodeURIComponent(s.id)}`"
+                  >{{ s.problemTitle || s.problem }}</RouterLink
+                >
+              </td>
+              <td>
+                <span class="sr-only">结果</span
+                ><span class="verdict" :class="verdictClass(s)">{{
+                  verdict(s)
+                }}</span>
+              </td>
+              <td class="score">
+                <span class="sr-only">分数</span>{{ scoreLabel(s) }}
+              </td>
+              <td><span class="sr-only">配置</span>{{ profile(s) }}</td>
+              <td class="time-cell">
+                <span class="sr-only">时间</span
+                >{{
+                  s.createdAt
+                    ? new Date(s.createdAt).toLocaleString('zh-CN')
+                    : '—'
+                }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <nav
+        v-if="prior.length || (rows.length && nextOffset !== null)"
+        class="pagination"
+        aria-label="提交记录分页"
+      >
+        <button
+          v-if="prior.length"
+          class="secondary"
+          :disabled="loading"
+          @click="previous"
+        >
+          上一页</button
+        ><button
+          v-if="nextOffset !== null"
+          class="secondary"
+          :disabled="loading"
+          @click="next"
+        >
+          下一页
+        </button>
+      </nav>
     </div>
-    <nav v-if="rows.length" class="pagination">
-      <button
-        v-if="prior.length"
-        class="secondary"
-        :disabled="loading"
-        @click="previous"
-      >
-        上一页</button
-      ><button
-        v-if="nextOffset !== null"
-        class="secondary"
-        :disabled="loading"
-        @click="next"
-      >
-        下一页
-      </button>
-    </nav>
   </section>
 </template>
 <style scoped>
-.submissions-page,
-.submission-list {
+.submissions-page {
+  min-width: 0;
+}
+.submission-card {
   display: grid;
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  min-width: 0;
+  padding: 14px;
 }
-.submission-row > a {
-  display: block;
-  margin-top: 6px;
-}
-.submission-row small {
-  display: block;
-  margin-top: 5px;
-  overflow-wrap: anywhere;
-}
-.filters {
+.toolbar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
 }
-.filters label:first-child {
-  display: grid;
-  gap: 5px;
+.id-filter {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
 }
-.filters input[type='search'] {
-  min-width: min(280px, 70vw);
+.id-filter input {
+  width: clamp(200px, 30vw, 322px);
+  height: 32px;
 }
 .own-filter {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 32px;
+  font-size: 14px;
+  white-space: nowrap;
 }
-.muted {
+.refresh {
+  margin-left: auto;
+}
+.state {
+  margin: 0;
+  padding: 12px 4px;
+}
+.table-scroll {
+  min-width: 0;
+  width: 100%;
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 14px;
+}
+td {
+  padding: 9px 8px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.35;
+  vertical-align: middle;
+}
+tr:hover {
+  background: var(--surface-muted);
+}
+tr:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+.id-cell code {
+  display: block;
+  width: 36ch;
+  max-width: none;
+  white-space: nowrap;
+  user-select: text;
+  font:
+    12px ui-monospace,
+    monospace;
+}
+.title-cell {
+  min-width: 120px;
+  max-width: 240px;
+}
+.title-cell a {
+  color: var(--text);
+  font-weight: 600;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.verdict {
+  font-weight: 600;
+}
+.verdict.accepted {
+  color: #087443;
+}
+.verdict.pending {
+  color: #8a5a00;
+}
+.verdict.failed {
+  color: #b42318;
+}
+[data-theme='dark'] .verdict.accepted {
+  color: #86efac;
+}
+[data-theme='dark'] .verdict.pending {
+  color: #fcd34d;
+}
+[data-theme='dark'] .verdict.failed {
+  color: #fca5a5;
+}
+.time-cell {
+  white-space: nowrap;
   color: var(--muted);
-}
-.empty {
-  text-align: center;
 }
 .pagination {
   display: flex;
+  justify-content: flex-end;
   gap: 8px;
+  padding-top: 10px;
 }
-@media (max-width: 550px) {
-  .filters {
-    align-items: stretch;
+@media (max-width: 950px) and (min-width: 581px) {
+  .id-cell code {
+    width: 14ch;
+    max-width: 14ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .filters label:first-child {
+}
+@media (max-width: 780px) {
+  .refresh {
+    margin-left: 0;
+  }
+}
+@media (max-width: 580px) {
+  .submission-card {
+    padding: 10px;
+  }
+  .toolbar {
+    align-items: center;
+  }
+  .id-filter {
     flex: 1 1 100%;
+  }
+  .id-filter input {
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .table-scroll {
+    overflow: visible;
+  }
+  table,
+  tbody,
+  tr,
+  td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'title verdict' 'id score' 'profile time';
+    gap: 2px 8px;
+    padding: 8px 0;
+    border-bottom: 0;
+  }
+  tr + tr {
+    border-top: 1px solid var(--border);
+  }
+  td:nth-child(4) {
+    text-align: right;
+  }
+  .title-cell,
+  td:nth-child(3) {
+    font-size: 14px;
+  }
+  .id-cell code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  td {
+    border: 0;
+    padding: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    font-size: 12px;
+  }
+  td:nth-child(1) {
+    grid-area: id;
+  }
+  td:nth-child(2) {
+    grid-area: title;
+  }
+  td:nth-child(3) {
+    grid-area: verdict;
+    text-align: right;
+  }
+  td:nth-child(4) {
+    grid-area: score;
+  }
+  td:nth-child(5) {
+    grid-area: profile;
+  }
+  td:nth-child(6) {
+    grid-area: time;
+    text-align: right;
+  }
+  .title-cell {
+    min-width: 0;
+    max-width: none;
+  }
+  .title-cell a {
+    min-width: 0;
+  }
+  .id-cell code {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .time-cell {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
 </style>

@@ -9,7 +9,7 @@ A standalone Go worker for HsOJ's native C++ queue. It uses HTTPS to talk to the
 - Multi-case testdata, `sum`/ `min` groups and subtask dependencies (score is recomputed by HsOJ from the per-case results).
 - Chunk-backed test files downloaded only through a valid active lease.
 - Persistent 4 GiB default SHA-256 content-addressed cache with LRU eviction.
-- Compile error, wrong answer, runtime error, time limit, memory limit and output limit verdicts (64 MiB stdout/stderr capture per process).
+- Compile error, wrong answer, runtime error, time limit, memory limit and output limit verdicts. Stdout, stderr, file I/O results and expected answers are capped at 1 GiB (1,073,741,824 bytes) per stream and per case. Stdout beyond 256 KiB is spooled to an unlinked temporary file. Only a 128 KiB diagnostic prefix of stderr is retained while enforcing the full stream limit. Answer comparison uses memory mapping instead of buffering the full output in Go heap memory. Compile diagnostics remain capped at 128 KiB, and the test data total limit is unchanged.
 
 Output-only problems continue to be evaluated by the website API. The worker is for the native C++ queue.
 

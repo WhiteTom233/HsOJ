@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -12,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -63,36 +61,6 @@ type launchSpec struct {
 	OutputLimitBytes  int64    `json:"outputLimitBytes,omitempty"`
 	OutputPath        string   `json:"outputPath,omitempty"`
 	Args              []string `json:"args"`
-}
-
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	max       int
-	truncated bool
-	onLimit   func()
-	once      sync.Once
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	remaining := b.max - b.buf.Len()
-	if remaining > 0 {
-		if remaining > n {
-			remaining = n
-		}
-		_, _ = b.buf.Write(p[:remaining])
-	}
-	if remaining < n {
-		b.truncated = true
-		if b.onLimit != nil {
-			b.once.Do(b.onLimit)
-		}
-	}
-	return n, nil
-}
-
-func (b *limitedBuffer) Bytes() []byte {
-	return append([]byte(nil), b.buf.Bytes()...)
 }
 
 func New(cfg Config) (*Runner, error) {
@@ -176,7 +144,7 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 		limits.MemoryMB = 32
 	}
 	if limits.OutputCap <= 0 {
-		limits.OutputCap = 64 * 1024
+		limits.OutputCap = MaxOutputBytes
 	}
 	if limits.WallTime <= 0 {
 		limits.WallTime = 30 * time.Second
@@ -247,7 +215,9 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	cmd.WaitDelay = 2 * time.Second
 	limitOutput := func() { killCgroup(cgroupPath) }
 	stdout := &limitedBuffer{max: int(limits.OutputCap), onLimit: limitOutput}
-	stderr := &limitedBuffer{max: int(limits.OutputCap), onLimit: limitOutput}
+	stderr := &limitedBuffer{max: int(limits.OutputCap), diagnostics: true, onLimit: limitOutput}
+	defer stdout.Close()
+	defer stderr.Close()
 	if limits.FileIO == nil {
 		cmd.Stdout = stdout
 		cmd.Stdin = limits.Stdin
@@ -267,6 +237,9 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	} else {
 		wall := time.Since(started)
 		return RunResult{ExitCode: -1, WallTime: wall, Stderr: []byte(err.Error()), InfrastructureError: true}
+	}
+	if stdout.err != nil || stderr.err != nil {
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), InfrastructureError: true}
 	}
 	wall := time.Since(started)
 	stats := readCgroupStats(cgroupPath)
@@ -342,6 +315,13 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 			}
 		}
 	}
+	if limits.FileIO == nil && !result.InfrastructureError && !result.TimedOut && !result.OutputLimit && !result.OOMKilled {
+		result.OutputFile = stdout.TakeFile()
+		if stdout.err != nil {
+			result.InfrastructureError = true
+			result.OutputFile = nil
+		}
+	}
 	return result
 }
 
@@ -399,7 +379,7 @@ func Launch(encoded string) error {
 }
 
 func applyRlimits(fileCap int64) error {
-	fsize := uint64(64 * 1024 * 1024)
+	fsize := uint64(MaxOutputBytes)
 	if fileCap > 0 {
 		fsize = uint64(fileCap + 1)
 	}

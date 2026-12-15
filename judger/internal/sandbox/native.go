@@ -129,7 +129,7 @@ func (r *Runner) runNative(ctx context.Context, workspace string, args []string,
 		l.MemoryMB = 32
 	}
 	if l.OutputCap <= 0 {
-		l.OutputCap = 64 << 10
+		l.OutputCap = MaxOutputBytes
 	}
 	w, e := filepath.Abs(workspace)
 	if e != nil {
@@ -176,7 +176,9 @@ func (r *Runner) runNative(ctx context.Context, workspace string, args []string,
 	}
 	cmd.WaitDelay = 2 * time.Second
 	out := &limitedBuffer{max: int(l.OutputCap)}
-	errout := &limitedBuffer{max: int(l.OutputCap)}
+	errout := &limitedBuffer{max: int(l.OutputCap), diagnostics: true}
+	defer out.Close()
+	defer errout.Close()
 	out.onLimit = func() { _ = cmd.Cancel() }
 	errout.onLimit = func() { _ = cmd.Cancel() }
 	if l.FileIO == nil {
@@ -211,6 +213,9 @@ func (r *Runner) runNative(ctx context.Context, workspace string, args []string,
 	}
 	e = cmd.Wait()
 	wall := time.Since(start)
+	if out.err != nil || errout.err != nil {
+		return RunResult{ExitCode: -1, WallTime: wall, Stdout: out.Bytes(), Stderr: errout.Bytes(), InfrastructureError: true}
+	}
 	if out.truncated || errout.truncated {
 		return RunResult{ExitCode: -1, WallTime: wall, OutputLimit: true, Stdout: out.Bytes(), Stderr: errout.Bytes()}
 	}
@@ -264,5 +269,13 @@ func (r *Runner) runNative(ctx context.Context, workspace string, args []string,
 	if s.Signal != 0 {
 		s.ExitCode = 128 + s.Signal
 	}
-	return RunResult{OutputFile: outputFile, ExitCode: s.ExitCode, Signal: fmt.Sprint(s.Signal), WallTime: wall, CPUTime: time.Duration(s.CPUUs) * time.Microsecond, PeakMemoryBytes: s.PeakKb * 1024, TimedOut: s.TimedOut || time.Duration(s.CPUUs)*time.Microsecond > l.WallTime, OutputLimit: s.OutputLimit, OOMKilled: s.OOMKilled, MemoryLimit: l.ReadOnlyWorkspace && nativeAllocationFailure(s.Signal, errout.Bytes()), Stdout: out.Bytes(), Stderr: errout.Bytes()}
+	result := RunResult{OutputFile: outputFile, ExitCode: s.ExitCode, Signal: fmt.Sprint(s.Signal), WallTime: wall, CPUTime: time.Duration(s.CPUUs) * time.Microsecond, PeakMemoryBytes: s.PeakKb * 1024, TimedOut: s.TimedOut || time.Duration(s.CPUUs)*time.Microsecond > l.WallTime, OutputLimit: s.OutputLimit, OOMKilled: s.OOMKilled, MemoryLimit: l.ReadOnlyWorkspace && nativeAllocationFailure(s.Signal, errout.Bytes()), Stdout: out.Bytes(), Stderr: errout.Bytes()}
+	if l.FileIO == nil && !result.InfrastructureError && !result.TimedOut && !result.OutputLimit && !result.OOMKilled {
+		result.OutputFile = out.TakeFile()
+		if out.err != nil {
+			result.InfrastructureError = true
+			result.OutputFile = nil
+		}
+	}
+	return result
 }

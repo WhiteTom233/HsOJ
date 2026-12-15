@@ -408,6 +408,10 @@ onUnmounted(() => {
   min-width: 0;
   overflow-x: auto;
 }
+.source-wrap pre.source,
+.source-wrap pre.source > code {
+  tab-size: 4;
+}
 .source-wrap pre.source {
   min-width: 0;
   max-width: 100%;

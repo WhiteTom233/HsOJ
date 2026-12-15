@@ -41,7 +41,7 @@ type preparedTest struct {
 	MemoryMb     int
 }
 
-const maxExpectedBytes = 64 * 1024 * 1024
+const maxExpectedBytes = sandbox.MaxOutputBytes
 
 func (e *Engine) loadChunk(ctx context.Context, job *protocol.Job, id string, size int64) ([]byte, error) {
 	digest := sha256.Sum256([]byte(id))
@@ -332,22 +332,37 @@ func evaluateRun(run sandbox.RunResult, expectedPath string, fileMode bool, time
 		return "", "Unable to load expected output"
 	}
 	if info.Size() > maxExpectedBytes {
-		return "", "Expected output exceeds the 64 MiB limit"
+		return "", "Expected output exceeds the 1 GiB limit"
 	}
-	if !fileMode {
-		expected, err := os.ReadFile(expectedPath)
+	if fileMode && output == nil {
+		return "WA", ""
+	}
+	var actualData []byte
+	if output != nil {
+		actualInfo, err := output.Stat()
 		if err != nil {
-			return "", "Unable to load expected output"
+			return "", "Unable to read program output"
 		}
-		if sameAnswer(run.Stdout, expected) {
-			return "AC", ""
+		if !actualInfo.Mode().IsRegular() {
+			return "", "Unable to read program output"
 		}
-		return "WA", ""
+		if actualInfo.Size() > maxExpectedBytes {
+			return "OLE", ""
+		}
+		if actualInfo.Size() > 0 {
+			actualData, err = syscall.Mmap(int(output.Fd()), 0, int(actualInfo.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+			if err != nil {
+				return "", "Unable to read program output"
+			}
+			defer syscall.Munmap(actualData)
+		}
+	} else {
+		actualData = run.Stdout
+		if int64(len(actualData)) > maxExpectedBytes {
+			return "OLE", ""
+		}
 	}
-	if output == nil {
-		return "WA", ""
-	}
-	matched, err := equalOutputFile(output, expectedPath, info.Size())
+	matched, err := equalOutputFile(actualData, expectedPath, info.Size())
 	if err != nil {
 		return "", "Unable to read program output"
 	}
@@ -357,24 +372,9 @@ func evaluateRun(run sandbox.RunResult, expectedPath string, fileMode bool, time
 	return "WA", ""
 }
 
-func equalOutputFile(actual *os.File, expectedPath string, expectedSize int64) (bool, error) {
-	info, err := actual.Stat()
-	if err != nil {
-		return false, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxExpectedBytes {
-		return false, nil
-	}
+func equalOutputFile(actualData []byte, expectedPath string, expectedSize int64) (bool, error) {
 	if expectedSize > maxExpectedBytes {
 		return false, nil
-	}
-	var actualData []byte
-	if info.Size() > 0 {
-		actualData, err = syscall.Mmap(int(actual.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
-		if err != nil {
-			return false, err
-		}
-		defer syscall.Munmap(actualData)
 	}
 	expected, err := os.Open(expectedPath)
 	if err != nil {

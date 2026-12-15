@@ -127,7 +127,7 @@ int main(){ std::ifstream in("sum.in"); int a,b; in>>a>>b; if(a==1){std::ofstrea
 func TestFileIOSparseOutputHitsOutputLimit(t *testing.T) {
 	engine := nativeFileIOEngine(t)
 	source := `#include <cstdio>
-int main(){ FILE *f=fopen("sum.out","w"); if(!f)return 2; if(fseek(f,64*1024*1024,SEEK_SET)!=0)return 3; fputc('x',f); fclose(f); }`
+int main(){ FILE *f=fopen("sum.out","w"); if(!f)return 2; if(fseek(f,1LL*1024*1024*1024,SEEK_SET)!=0)return 3; fputc('x',f); fclose(f); }`
 	got := engine.Run(context.Background(), fileIOJob(source, protocol.TestCase{Input: "", Expected: ""}))
 	if got.Verdict != "OLE" {
 		t.Fatalf("sparse output verdict=%s msg=%q", got.Verdict, got.Message)
