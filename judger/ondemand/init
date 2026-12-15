@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/usr/bin
+/bin/busybox mkdir -p /guest
+/bin/busybox mount -t tmpfs -o size=800m tmpfs /guest
+/bin/busybox cp -a /usr /bin /sbin /lib /lib64 /dev /etc /work /proc /sys /tmp /run /boot-session /guest/
+if [ -f /hsoj-judger ]; then /bin/busybox cp -a /hsoj-judger /guest/; fi
+exec /bin/busybox switch_root /guest /boot-session

@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -17,68 +19,95 @@ type Worker struct {
 	PollInterval time.Duration
 }
 
+func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
+	job, err := w.Client.Poll(ctx)
+	if err != nil {
+		return false, err
+	}
+	if job == nil {
+		return false, nil
+	}
+	log.Printf("worker %d claimed submission %s attempt=%d", w.ID, job.ID, job.Attempt)
+	result, lost := w.runWithHeartbeat(ctx, job)
+	if lost {
+		return false, fmt.Errorf("job lease lost")
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	finishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := w.Client.Finish(finishCtx, job, result); err != nil {
+		return true, err
+	}
+	return true, nil
+}
 func (w *Worker) Run(ctx context.Context) {
 	if w.PollInterval <= 0 {
 		w.PollInterval = 2 * time.Second
 	}
 	for ctx.Err() == nil {
-		pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		job, err := w.Client.Poll(pollCtx)
-		cancel()
+		processed, err := w.ProcessOne(ctx)
 		if err != nil {
-			log.Printf("worker %d poll: %v", w.ID, err)
+			log.Printf("worker %d: %v", w.ID, err)
+		}
+		if !processed {
 			sleep(ctx, w.PollInterval)
-			continue
 		}
-		if job == nil {
-			sleep(ctx, w.PollInterval)
-			continue
-		}
-		log.Printf("worker %d claimed submission %s attempt=%d profile=%s %s", w.ID, job.ID, job.Attempt, job.Profile.Standard, job.Profile.Optimization)
-		result := w.runWithHeartbeat(ctx, job)
-		finishCtx, finishCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := w.Client.Finish(finishCtx, job, result); err != nil {
-			log.Printf("worker %d finish %s: %v", w.ID, job.ID, err)
-		}
-		finishCancel()
 	}
 }
-
-func (w *Worker) runWithHeartbeat(ctx context.Context, job *protocol.Job) protocol.Result {
+func (w *Worker) runWithHeartbeat(ctx context.Context, job *protocol.Job) (protocol.Result, bool) {
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	heartbeatDone := make(chan struct{})
+	lost := make(chan bool, 1)
+	done := make(chan struct{})
 	go func() {
-		defer close(heartbeatDone)
+		defer close(done)
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+		fails := 0
 		for {
 			select {
 			case <-jobCtx.Done():
 				return
 			case <-ticker.C:
-				heartbeatCtx, heartbeatCancel := context.WithTimeout(jobCtx, 10*time.Second)
-				err := w.Client.Heartbeat(heartbeatCtx, job)
-				heartbeatCancel()
+				hctx, hcancel := context.WithTimeout(jobCtx, 10*time.Second)
+				err := w.Client.Heartbeat(hctx, job)
+				hcancel()
 				if err != nil {
-					log.Printf("worker %d heartbeat %s: %v", w.ID, job.ID, err)
-					cancel()
-					return
+					var status *client.StatusError
+					if errors.As(err, &status) && (status.Code == 401 || status.Code == 403 || status.Code == 409) {
+						lost <- true
+						cancel()
+						return
+					}
+					fails++
+					if fails >= 3 {
+						lost <- true
+						cancel()
+						return
+					}
+				} else {
+					fails = 0
 				}
 			}
 		}
 	}()
 	result := w.Engine.Run(jobCtx, job)
 	cancel()
-	<-heartbeatDone
-	return result
+	<-done
+	select {
+	case l := <-lost:
+		return result, l
+	default:
+		return result, ctx.Err() != nil
+	}
 }
-
-func sleep(ctx context.Context, duration time.Duration) {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
+func sleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
 	select {
 	case <-ctx.Done():
-	case <-timer.C:
+	case <-t.C:
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os"
 	"os/exec"
@@ -29,6 +30,26 @@ func main() {
 		return
 	}
 
+	checkMode := flag.Bool("check", false, "check local runner and API heartbeat without claiming jobs")
+	onceMode := flag.Bool("once", false, "poll at most one job")
+	drainMode := flag.Bool("drain", false, "process serially until the first empty poll")
+	channelMode := flag.Bool("channel", false, "use offline VM virtio channel")
+	flag.Parse()
+	selected := 0
+	for _, enabled := range []bool{*checkMode, *onceMode, *drainMode} {
+		if enabled {
+			selected++
+		}
+	}
+	if selected > 1 {
+		log.Fatal("--check, --once, and --drain are mutually exclusive")
+	}
+	if *channelMode && selected != 1 {
+		log.Fatal("--channel requires exactly one of --check, --once, or --drain")
+	}
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected positional arguments")
+	}
 	baseURL := env("HSOJ_BASE_URL", "")
 	token := env("HSOJ_NODE_TOKEN", "")
 	workDir := env("HSOJ_WORK_DIR", "/var/lib/hsoj-judger")
@@ -38,7 +59,7 @@ func main() {
 	bwrap := env("HSOJ_BWRAP", "bwrap")
 	cgroupRoot := env("HSOJ_CGROUP_ROOT", "")
 
-	if baseURL == "" || token == "" {
+	if !*channelMode && (baseURL == "" || token == "") {
 		log.Fatal("HSOJ_BASE_URL and HSOJ_NODE_TOKEN are required")
 	}
 	if cacheGiB < 1 || cacheGiB > 64 {
@@ -50,9 +71,20 @@ func main() {
 	if _, err := exec.LookPath("g++"); err != nil {
 		log.Fatalf("g++ is required: %v", err)
 	}
-	api, err := client.New(baseURL, token, 30*time.Second)
+	var api *client.Client
+	var err error
+	if *channelMode {
+		device, openErr := os.OpenFile("/dev/vport0p1", os.O_RDWR, 0)
+		if openErr != nil {
+			log.Fatal("offline channel unavailable")
+		}
+		defer device.Close()
+		api = client.NewChannel(device)
+	} else {
+		api, err = client.New(baseURL, token, 30*time.Second)
+	}
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("client initialization failed")
 	}
 	runner, err := sandbox.New(sandbox.Config{Bwrap: bwrap, CgroupRoot: cgroupRoot})
 	if err != nil {
@@ -60,6 +92,13 @@ func main() {
 	}
 	if err := runner.Check(); err != nil {
 		log.Fatal(err)
+	}
+	if *checkMode {
+		if err := api.Heartbeat(context.Background(), nil); err != nil {
+			log.Fatal("API heartbeat failed")
+		}
+		log.Print("runner and API check passed")
+		return
 	}
 	if err := os.MkdirAll(workDir, 0700); err != nil {
 		log.Fatal(err)
@@ -73,6 +112,27 @@ func main() {
 	stats := engine.Cache.Stats()
 	log.Printf("HsOJ judger ready: cache=%d/%d bytes objects=%d", stats.UsedBytes, stats.MaxBytes, stats.Objects)
 
+	if *onceMode || *drainMode {
+		boundedCtx, stopBounded := context.WithCancel(context.Background())
+		defer stopBounded()
+		w := &worker.Worker{ID: 1, Client: api, Engine: engine, PollInterval: pollInterval}
+		count := 0
+		for {
+			processed, processErr := w.ProcessOne(boundedCtx)
+			if processErr != nil {
+				log.Fatal("bounded worker failed")
+			}
+			if !processed {
+				log.Printf("queue empty; completed %d jobs", count)
+				return
+			}
+			count++
+			log.Printf("completed %d jobs", count)
+			if *onceMode {
+				return
+			}
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var wait sync.WaitGroup

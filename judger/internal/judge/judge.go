@@ -2,6 +2,7 @@ package judge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,15 +25,18 @@ type Engine struct {
 	Config  Config
 	Cache   *cache.Cache
 	Client  *client.Client
-	Sandbox *sandbox.Runner
+	Sandbox sandboxRunner
+}
+
+type sandboxRunner interface {
+	Run(context.Context, string, []string, sandbox.RunLimits) sandbox.RunResult
 }
 
 type preparedTest struct {
-	InputPath       string
-	Expected        string
-	ExpectedTooLarge bool
-	TimeMs          int
-	MemoryMb        int
+	InputPath    string
+	ExpectedPath string
+	TimeMs       int
+	MemoryMb     int
 }
 
 const maxExpectedBytes = 64 * 1024 * 1024
@@ -54,23 +58,26 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 	}
 	workspace, err := os.MkdirTemp(e.Config.WorkDir, "job-")
 	if err != nil {
-		return protocol.Result{Verdict: "JE", Message: err.Error()}
+		return judgeError("Unable to prepare the judging environment")
 	}
 	defer os.RemoveAll(workspace)
 	testdataDir, err := os.MkdirTemp(e.Config.WorkDir, "cases-")
 	if err != nil {
-		return protocol.Result{Verdict: "JE", Message: err.Error()}
+		return judgeError("Unable to prepare the judging environment")
 	}
 	defer os.RemoveAll(testdataDir)
 
 	if err := os.WriteFile(filepath.Join(workspace, "main.cpp"), []byte(job.Source), 0600); err != nil {
-		return protocol.Result{Verdict: "JE", Message: err.Error()}
+		return judgeError("Unable to prepare the judging environment")
 	}
 	compile := e.Sandbox.Run(ctx, workspace,
 		[]string{"g++", "-std=" + job.Profile.Standard, job.Profile.Optimization, "-pipe", "-s", "-o", "/work/main", "/work/main.cpp"},
 		sandbox.RunLimits{WallTime: 30 * time.Second, MemoryMB: 1024, OutputCap: 128 * 1024})
 	if compile.TimedOut {
 		return protocol.Result{Verdict: "CE", Message: "Compilation timed out"}
+	}
+	if compile.InfrastructureError || ctx.Err() != nil {
+		return judgeError("Judging was interrupted")
 	}
 	if compile.OutputLimit {
 		return protocol.Result{Verdict: "CE", Message: "Compiler output limit exceeded"}
@@ -84,13 +91,16 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 
 	tests, err := e.loadTests(ctx, job, testdataDir)
 	if err != nil {
-		return protocol.Result{Verdict: "JE", Message: err.Error()}
+		if ctx.Err() != nil {
+			return judgeError("Judging was interrupted")
+		}
+		return judgeError("Unable to load test data")
 	}
 	results := make([]protocol.CaseResult, 0, len(tests))
 	overall := "AC"
 	for _, test := range tests {
 		if err := ctx.Err(); err != nil {
-			return protocol.Result{Verdict: "JE", Cases: results, Message: err.Error()}
+			return protocol.Result{Verdict: "JE", Cases: results, Message: "Judging was interrupted"}
 		}
 		timeMs := firstPositive(test.TimeMs, job.Limits.TimeMs)
 		if timeMs <= 0 {
@@ -102,7 +112,7 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 		}
 		input, err := os.Open(test.InputPath)
 		if err != nil {
-			return protocol.Result{Verdict: "JE", Cases: results, Message: err.Error()}
+			return protocol.Result{Verdict: "JE", Cases: results, Message: "Unable to load test data"}
 		}
 		run := e.Sandbox.Run(ctx, workspace, []string{"/build/main"}, sandbox.RunLimits{
 			WallTime: time.Duration(timeMs) * time.Millisecond,
@@ -110,6 +120,9 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 			Stdin: input, ReadOnlyWorkspace: true,
 		})
 		_ = input.Close()
+		if run.InfrastructureError || ctx.Err() != nil {
+			return protocol.Result{Verdict: "JE", Cases: results, Message: "Judging was interrupted"}
+		}
 		verdict := "AC"
 		switch {
 		case run.TimedOut:
@@ -120,8 +133,18 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 			verdict = "OLE"
 		case run.ExitCode != 0:
 			verdict = "RE"
-		case test.ExpectedTooLarge || !equalOutput(string(run.Stdout), test.Expected):
-			verdict = "WA"
+		default:
+			expected, err := readExpected(test.ExpectedPath)
+			if err != nil {
+				var tooLarge expectedOutputTooLargeError
+				if errors.As(err, &tooLarge) {
+					return protocol.Result{Verdict: "JE", Cases: results, Message: "Expected output exceeds the 64 MiB limit"}
+				}
+				return protocol.Result{Verdict: "JE", Cases: results, Message: "Unable to load expected output"}
+			}
+			if !equalOutput(string(run.Stdout), string(expected)) {
+				verdict = "WA"
+			}
 		}
 		results = append(results, protocol.CaseResult{
 			Verdict: verdict, TimeMs: run.WallTime.Milliseconds(),
@@ -131,7 +154,17 @@ func (e *Engine) Run(ctx context.Context, job *protocol.Job) protocol.Result {
 			overall = verdict
 		}
 	}
-	return protocol.Result{Verdict: overall, Cases: results}
+	score := 0
+	if len(tests) > 0 {
+		passed := 0
+		for _, result := range results {
+			if result.Verdict == "AC" {
+				passed++
+			}
+		}
+		score = passed * 100 / len(tests)
+	}
+	return protocol.Result{Verdict: overall, Cases: results, Score: score}
 }
 
 func (e *Engine) loadTests(ctx context.Context, job *protocol.Job, root string) ([]preparedTest, error) {
@@ -142,13 +175,12 @@ func (e *Engine) loadTests(ctx context.Context, job *protocol.Job, root string) 
 			if err := os.WriteFile(inputPath, []byte(test.Input), 0600); err != nil {
 				return nil, err
 			}
-			expectedTooLarge := len(test.Expected) > maxExpectedBytes
-			expected := test.Expected
-			if expectedTooLarge {
-				expected = ""
+			expectedPath := filepath.Join(root, fmt.Sprintf("case-%05d.out", i+1))
+			if err := os.WriteFile(expectedPath, []byte(test.Expected), 0600); err != nil {
+				return nil, err
 			}
 			tests = append(tests, preparedTest{
-				InputPath: inputPath, Expected: expected, ExpectedTooLarge: expectedTooLarge,
+				InputPath: inputPath, ExpectedPath: expectedPath,
 				TimeMs: test.TimeMs, MemoryMb: test.MemoryMb,
 			})
 		}
@@ -243,22 +275,9 @@ func (e *Engine) loadTests(ctx context.Context, job *protocol.Job, root string) 
 			if !inputOK || !outputOK {
 				return nil, fmt.Errorf("test data references a missing file")
 			}
-			info, err := os.Stat(outputPath)
-			if err != nil {
-				return nil, err
-			}
-			expectedTooLarge := info.Size() > maxExpectedBytes
-			var expected string
-			if !expectedTooLarge {
-				data, err := os.ReadFile(outputPath)
-				if err != nil {
-					return nil, err
-				}
-				expected = string(data)
-			}
 			tests = append(tests, preparedTest{
-				InputPath: inputPath, Expected: expected, ExpectedTooLarge: expectedTooLarge,
-				TimeMs: firstPositive(test.TimeMs, group.TimeMs),
+				InputPath: inputPath, ExpectedPath: outputPath,
+				TimeMs:   firstPositive(test.TimeMs, group.TimeMs),
 				MemoryMb: firstPositive(test.MemoryMb, group.MemoryMb),
 			})
 		}
@@ -294,6 +313,25 @@ func firstPositive(a, b int) int {
 
 func equalOutput(actual, expected string) bool {
 	return normalize(actual) == normalize(expected)
+}
+
+func readExpected(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxExpectedBytes {
+		return nil, expectedOutputTooLargeError{}
+	}
+	return os.ReadFile(path)
+}
+
+type expectedOutputTooLargeError struct{}
+
+func (expectedOutputTooLargeError) Error() string { return "expected output exceeds the 64 MiB limit" }
+
+func judgeError(message string) protocol.Result {
+	return protocol.Result{Verdict: "JE", Message: message}
 }
 
 func normalize(value string) string {

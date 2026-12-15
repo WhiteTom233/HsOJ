@@ -27,24 +27,25 @@ type Runner struct {
 }
 
 type RunLimits struct {
-	WallTime             time.Duration
-	MemoryMB             int
-	OutputCap            int64
-	Stdin                io.Reader
-	ReadOnlyWorkspace    bool
+	WallTime          time.Duration
+	MemoryMB          int
+	OutputCap         int64
+	Stdin             io.Reader
+	ReadOnlyWorkspace bool
 }
 
 type RunResult struct {
-	ExitCode       int
-	Signal         string
-	TimedOut       bool
-	OutputLimit    bool
-	WallTime       time.Duration
-	CPUTime        time.Duration
-	PeakMemoryBytes int64
-	OOMKilled      bool
-	Stdout         []byte
-	Stderr         []byte
+	ExitCode            int
+	Signal              string
+	TimedOut            bool
+	OutputLimit         bool
+	WallTime            time.Duration
+	CPUTime             time.Duration
+	PeakMemoryBytes     int64
+	OOMKilled           bool
+	InfrastructureError bool
+	Stdout              []byte
+	Stderr              []byte
 }
 
 type launchSpec struct {
@@ -104,28 +105,20 @@ func New(cfg Config) (*Runner, error) {
 }
 
 func (r *Runner) Check() error {
-	idBytes := make([]byte, 8)
-	if _, err := rand.Read(idBytes); err != nil {
-		return err
-	}
-	cgroupPath, err := createCgroup(r.config.CgroupRoot, fmt.Sprintf("check-%x", idBytes), 64*1024*1024, 16)
+	workspace, err := os.MkdirTemp("", "hsoj-sandbox-check-")
 	if err != nil {
-		return fmt.Errorf("cgroup v2 delegation is unavailable: %w", err)
+		return fmt.Errorf("create sandbox self-test workspace: %w", err)
 	}
-	cleanupCgroup(cgroupPath)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	args := []string{"--die-with-parent", "--new-session", "--unshare-all"}
-	args = appendSystemMount(args, "/usr", "/usr")
-	args = appendSystemMount(args, "/bin", "/bin")
-	args = appendSystemMount(args, "/lib", "/lib")
-	args = appendSystemMount(args, "/lib64", "/lib64")
-	args = append(args, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
-	args = appendCapabilityDrops(args)
-	args = append(args, "--", "/usr/bin/true")
-	cmd := exec.CommandContext(ctx, r.config.Bwrap, args...)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("bubblewrap self-test failed: %w: %s", err, strings.TrimSpace(string(output)))
+	defer os.RemoveAll(workspace)
+	result := r.Run(context.Background(), workspace, []string{"/usr/bin/true"}, RunLimits{
+		WallTime: 5 * time.Second, MemoryMB: 64, OutputCap: 4096,
+	})
+	if result.InfrastructureError {
+		return fmt.Errorf("sandbox self-test infrastructure failure: %s", strings.TrimSpace(string(result.Stderr)))
+	}
+	if result.TimedOut || result.OutputLimit || result.OOMKilled || result.ExitCode != 0 {
+		return fmt.Errorf("sandbox self-test failed: exit=%d timeout=%t output_limit=%t oom=%t signal=%s: %s",
+			result.ExitCode, result.TimedOut, result.OutputLimit, result.OOMKilled, result.Signal, strings.TrimSpace(string(result.Stderr)))
 	}
 	return nil
 }
@@ -143,31 +136,32 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	}
 	workspace, err := filepath.Abs(workspace)
 	if err != nil {
-		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error())}
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
-		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error())}
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
 	id := fmt.Sprintf("%x", idBytes)
 	cgroupPath, err := createCgroup(r.config.CgroupRoot, id, int64(limits.MemoryMB)*1024*1024, 64)
 	if err != nil {
-		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error())}
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
 	defer cleanupCgroup(cgroupPath)
 
 	spec := launchSpec{Bwrap: r.config.Bwrap, CgroupPath: cgroupPath, Workspace: workspace, ReadOnlyWorkspace: limits.ReadOnlyWorkspace, Args: args}
 	encoded, err := json.Marshal(spec)
 	if err != nil {
-		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error())}
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
 	executable, err := os.Executable()
 	if err != nil {
-		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error())}
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, limits.WallTime)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, executable, "__sandbox", base64.RawURLEncoding.EncodeToString(encoded))
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C", "LC_ALL=C"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		killCgroup(cgroupPath)
@@ -187,19 +181,59 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Stdin = limits.Stdin
+	statusReader, statusWriter, err := os.Pipe()
+	if err != nil {
+		return RunResult{ExitCode: -1, WallTime: time.Since(started), Stderr: []byte(err.Error()), InfrastructureError: true}
+	}
+	defer statusReader.Close()
+	cmd.ExtraFiles = []*os.File{statusWriter}
 
 	err = cmd.Start()
+	_ = statusWriter.Close()
 	if err == nil {
 		err = cmd.Wait()
+	} else {
+		wall := time.Since(started)
+		return RunResult{ExitCode: -1, WallTime: wall, Stderr: []byte(err.Error()), InfrastructureError: true}
 	}
 	wall := time.Since(started)
 	stats := readCgroupStats(cgroupPath)
+	statusJSON, statusErr := io.ReadAll(statusReader)
+	var bwrapStatus struct {
+		ExitCode *int `json:"exit-code"`
+	}
+	if statusErr == nil {
+		var found bool
+		for _, line := range strings.Split(string(statusJSON), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var candidate struct {
+				ExitCode *int `json:"exit-code"`
+			}
+			if err := json.Unmarshal([]byte(line), &candidate); err != nil {
+				statusErr = err
+				break
+			}
+			if candidate.ExitCode != nil {
+				bwrapStatus = candidate
+				found = true
+			}
+		}
+		if !found && statusErr == nil {
+			statusErr = fmt.Errorf("bubblewrap status did not contain child exit result")
+		}
+	}
 	result := RunResult{
 		ExitCode: 0, WallTime: wall, CPUTime: time.Duration(stats.cpuUsec) * time.Microsecond,
 		PeakMemoryBytes: stats.peakMemory, OOMKilled: stats.oomKills > 0,
 		OutputLimit: stdout.truncated || stderr.truncated,
-		Stdout: stdout.Bytes(), Stderr: stderr.Bytes(),
-		TimedOut: runCtx.Err() == context.DeadlineExceeded,
+		Stdout:      stdout.Bytes(), Stderr: stderr.Bytes(),
+		TimedOut:            runCtx.Err() == context.DeadlineExceeded,
+		InfrastructureError: statusErr != nil || bwrapStatus.ExitCode == nil,
+	}
+	if bwrapStatus.ExitCode != nil {
+		result.ExitCode = *bwrapStatus.ExitCode
 	}
 	if err != nil {
 		result.ExitCode = -1
@@ -210,7 +244,11 @@ func (r *Runner) Run(ctx context.Context, workspace string, args []string, limit
 			}
 		} else {
 			result.Stderr = append(result.Stderr, []byte(err.Error())...)
+			result.InfrastructureError = !result.TimedOut && !result.OutputLimit && !result.OOMKilled
 		}
+	}
+	if result.TimedOut || result.OutputLimit || result.OOMKilled {
+		result.InfrastructureError = false
 	}
 	return result
 }
@@ -234,6 +272,8 @@ func Launch(encoded string) error {
 		return fmt.Errorf("apply process limits: %w", err)
 	}
 	args := []string{"--die-with-parent", "--new-session", "--unshare-all", "--hostname", "hsoj-sandbox"}
+	const statusFD = 3
+	args = append(args, "--json-status-fd", fmt.Sprint(statusFD))
 	args = appendSystemMount(args, "/usr", "/usr")
 	args = appendSystemMount(args, "/bin", "/bin")
 	args = appendSystemMount(args, "/sbin", "/sbin")
@@ -282,15 +322,7 @@ func applyRlimits() error {
 }
 
 func appendCapabilityDrops(args []string) []string {
-	for _, capability := range []string{
-		"CAP_SYS_ADMIN", "CAP_SYS_PTRACE", "CAP_SYS_MODULE", "CAP_SYS_RAWIO",
-		"CAP_SYS_BOOT", "CAP_SYS_TIME", "CAP_NET_ADMIN", "CAP_NET_RAW",
-		"CAP_MKNOD", "CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP",
-		"CAP_SYS_CHROOT", "CAP_SYS_RESOURCE", "CAP_SYS_NICE",
-	} {
-		args = append(args, "--cap-drop", capability)
-	}
-	return args
+	return append(args, "--cap-drop", "ALL")
 }
 
 func appendSystemMount(args []string, source, destination string) []string {

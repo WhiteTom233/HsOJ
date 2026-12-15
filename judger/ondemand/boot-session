@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin HOME=/state TMPDIR=/tmp
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t devtmpfs devtmpfs /dev
+mount -t sysfs sysfs /sys
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mount -t tmpfs -o mode=1777,size=384M tmpfs /tmp
+echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/worker
+for x in '' /cgroup.procs /cgroup.subtree_control /cgroup.threads; do chown 1000:1000 "/sys/fs/cgroup/worker$x"; done
+insmod /work/virtio_blk.ko
+for n in 1 2 3 4 5; do [ -b /dev/vda ] && [ -c /dev/vport0p1 ] && break; sleep 1; done
+mkdir /state
+mount -t ext4 -o nosuid,nodev /dev/vda /state
+chown 1000:1000 /state /dev/vport0p1
+chmod 600 /dev/vport0p1
+mode=$(sed -n 's/.*hsoj=\([a-z]*\).*/\1/p' /proc/cmdline)
+case "$mode" in check|drain|once) ;; *) poweroff -f; exit 1;; esac
+export HSOJ_WORK_DIR=/state/node HSOJ_CACHE_GIB=4
+rc=0
+( echo 0 > /sys/fs/cgroup/worker/cgroup.procs; exec /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs /hsoj-judger --channel "--$mode" ) || rc=$?
+sync
+umount /state
+echo "HSOJ_EXIT=$rc"
+poweroff -f

@@ -61,3 +61,17 @@ The chunk endpoint validates that the requested chunk belongs to the active subm
 The cache is a quota, not a reservation: it can use up to the configured capacity and will evict least-recently-used blobs. Test files are staged outside the sandbox for each active job, so provision disk for the cache quota plus up to 1 GiB of temporary test data per concurrent worker, build workspaces, and normal OS headroom. For high availability, run multiple worker hosts with separate cache directories and the same node token. Rotate the token by updating `NATIVE_NODE_SHA256` and restarting all workers.
 
 Review host hardening and compiler package updates regularly. The judge service should be deployed on a dedicated Linux VM with cgroup v2 and Bubblewrap; Cloudflare Workers/Sites are not an execution environment for untrusted native programs.
+
+
+## 临时按需会话
+
+若当前计算环境提供受信任的站点项目 token 读取工具，可使用 [ondemand/README.md](ondemand/README.md) 在当前计算会话中按需启动 worker。该流程使用 Debian 13 x86_64、GCC 14、QEMU TCG 离线 guest 和 Bubblewrap/cgroup v2 沙箱；它不要求用户准备个人服务器，也不会自动启动或跨会话持久运行。通常用户请求启动评测时使用 `--drain`，队列为空后进程退出，后续任务需要再次启动。计算会话重置会丢弃本地工作目录、最多 4 GiB 缓存和 7 GiB 稀疏工作卷。每个测试点的标准输出和参考答案上限均为 64 MiB。运行时间不可与原生 CPU 评测直接比较。凭据必须仅从固定站点项目安全读取并通过 runner 的隐藏 stdin 输入，绝不写入文件、命令行或日志。
+
+可选 smoke test 仅在已准备的隔离 Linux guest 中运行，并保持 Bubblewrap 与 cgroup v2 限制有效。在 `judger/` 下先构建二进制，再通过绝对路径设置 `HSOJ_SMOKE_BINARY`。
+
+```sh
+go build -o /absolute/private/workdir/hsoj-judger ./cmd/hsoj-judger
+HSOJ_SMOKE_BINARY=/absolute/private/workdir/hsoj-judger go test ./internal/worker -run TestNativeSmoke -count=1
+```
+
+未设置该环境变量时测试会跳过。

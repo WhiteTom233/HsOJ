@@ -39,7 +39,38 @@ func writeControl(path, value string) error {
 	return err
 }
 
+func currentCgroupPath() string {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "0::") {
+			return filepath.Clean(filepath.Join("/sys/fs/cgroup", filepath.FromSlash(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "0::")), "/"))))
+		}
+	}
+	return ""
+}
+
+func ensureManagerLeaf(root, current string, pid int) error {
+	root, _ = filepath.Abs(root)
+	current, _ = filepath.Abs(current)
+	if root == current && root != "/sys/fs/cgroup" {
+		leaf := filepath.Join(root, "hsoj-manager")
+		if err := os.Mkdir(leaf, 0700); err != nil && !os.IsExist(err) {
+			return fmt.Errorf("create manager cgroup: %w", err)
+		}
+		if err := writeControl(filepath.Join(leaf, "cgroup.procs"), strconv.Itoa(pid)); err != nil {
+			return fmt.Errorf("move process into manager cgroup: %w", err)
+		}
+	}
+	return nil
+}
+
 func createCgroup(root, name string, memoryBytes int64, pids int) (string, error) {
+	return createCgroupForPID(root, name, memoryBytes, pids, os.Getpid(), currentCgroupPath())
+}
+func createCgroupForPID(root, name string, memoryBytes int64, pids, pid int, current string) (string, error) {
 	if root == "" || strings.ContainsAny(name, "/\\") || name == "" {
 		return "", fmt.Errorf("invalid cgroup root or name")
 	}
@@ -72,6 +103,9 @@ func createCgroup(root, name string, memoryBytes int64, pids int) (string, error
 		}
 	}
 	if len(additions) > 0 {
+		if err := ensureManagerLeaf(root, current, pid); err != nil {
+			return "", err
+		}
 		if err := writeControl(subtreePath, strings.Join(additions, " ")); err != nil {
 			return "", fmt.Errorf("enable delegated cgroup controllers (systemd Delegate=cpu memory pids): %w", err)
 		}
@@ -81,10 +115,10 @@ func createCgroup(root, name string, memoryBytes int64, pids int) (string, error
 		return "", fmt.Errorf("create job cgroup: %w", err)
 	}
 	values := map[string]string{
-		"memory.max": strconv.FormatInt(memoryBytes, 10),
-		"memory.swap.max": "0",
-		"pids.max": strconv.Itoa(pids),
-		"cpu.max": "100000 100000",
+		"memory.max":       strconv.FormatInt(memoryBytes, 10),
+		"memory.swap.max":  "0",
+		"pids.max":         strconv.Itoa(pids),
+		"cpu.max":          "100000 100000",
 		"memory.oom.group": "1",
 	}
 	for file, value := range values {

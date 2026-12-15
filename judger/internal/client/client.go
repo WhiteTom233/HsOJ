@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +20,10 @@ import (
 
 const maxChunkBytes = 4 * 1024 * 1024
 
+type StatusError struct{ Code int }
+
+func (e *StatusError) Error() string { return fmt.Sprintf("HsOJ API request failed: HTTP %d", e.Code) }
+
 type Client struct {
 	baseURL string
 	token   string
@@ -29,6 +34,11 @@ func New(baseURL, token string, timeout time.Duration) (*Client, error) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return nil, fmt.Errorf("HSOJ_BASE_URL must be an absolute HTTP(S) origin")
+	}
+	host := u.Hostname()
+	loopback := host == "localhost" || net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		return nil, fmt.Errorf("HSOJ_BASE_URL must use HTTPS except for loopback development")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("HSOJ_BASE_URL must not contain credentials, query, or fragment")
@@ -45,8 +55,8 @@ func New(baseURL, token string, timeout time.Duration) (*Client, error) {
 	}
 	return &Client{
 		baseURL: strings.TrimRight(u.String(), "/"),
-		token: token,
-		http: &http.Client{Timeout: timeout},
+		token:   token,
+		http:    &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
 
@@ -80,12 +90,8 @@ func (c *Client) request(ctx context.Context, method, path string, body any, hea
 
 func responseError(resp *http.Response) error {
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	message := strings.TrimSpace(string(data))
-	if message == "" {
-		message = resp.Status
-	}
-	return fmt.Errorf("HsOJ API: %s: %s", resp.Status, message)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+	return &StatusError{Code: resp.StatusCode}
 }
 
 func (c *Client) Poll(ctx context.Context) (*protocol.Job, error) {
@@ -129,6 +135,9 @@ func (c *Client) Heartbeat(ctx context.Context, job *protocol.Job) error {
 }
 
 func (c *Client) Finish(ctx context.Context, job *protocol.Job, result protocol.Result) error {
+	if result.Cases == nil {
+		result.Cases = []protocol.CaseResult{}
+	}
 	body := map[string]any{
 		"id": job.ID, "leaseToken": job.LeaseToken, "result": result,
 	}
@@ -145,7 +154,7 @@ func (c *Client) Finish(ctx context.Context, job *protocol.Job, result protocol.
 
 func (c *Client) FetchChunk(ctx context.Context, job *protocol.Job, chunkID string) ([]byte, string, error) {
 	headers := map[string]string{
-		"X-HsOJ-Job": job.ID,
+		"X-HsOJ-Job":         job.ID,
 		"X-HsOJ-Lease-Token": job.LeaseToken,
 	}
 	resp, err := c.request(ctx, http.MethodGet, "chunks/"+url.PathEscape(chunkID), nil, headers)
